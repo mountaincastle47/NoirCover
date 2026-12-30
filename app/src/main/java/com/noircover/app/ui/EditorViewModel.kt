@@ -1,0 +1,1108 @@
+package com.noircover.app.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.noircover.app.core.AutoBwProcessor
+import com.noircover.app.core.BatchQueueController
+import com.noircover.app.core.BatchQueueState
+import com.noircover.app.core.CropGeometry
+import com.noircover.app.core.ExifOrientationMapper
+import com.noircover.app.core.ImageTransform
+import com.noircover.app.core.IntCropSquare
+import com.noircover.app.core.NudgeDirection
+import com.noircover.app.data.ExportConfig
+import com.noircover.app.data.ExportPreferencesRepository
+import com.noircover.app.data.ExportResult
+import com.noircover.app.data.PickerPreferences
+import com.noircover.app.imaging.ExportPipeline
+import com.noircover.app.imaging.ImageLoader
+import com.noircover.app.imaging.LoadedSourceImage
+import com.noircover.app.imaging.ParentalAdvisoryRenderer
+import com.noircover.app.imaging.toMetadata
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
+
+enum class EditorControlTab {
+    CROP,
+    TRANSFORM
+}
+
+data class BatchExportProgress(
+    val currentItemNumber: Int,
+    val completed: Int,
+    val total: Int,
+    val exportedCount: Int,
+    val failedCount: Int,
+    val isCancelling: Boolean = false
+)
+
+data class BatchSummaryState(
+    val results: List<ExportResult>,
+    val totalCount: Int,
+    val skippedCount: Int,
+    val failedItems: List<Pair<Int, String>>
+)
+
+data class EditorUiState(
+    val loadedImage: LoadedSourceImage? = null,
+    val isLoadingImage: Boolean = false,
+    val crop: IntCropSquare? = null,
+    val transform: ImageTransform = ImageTransform(),
+    val orientedPreviewBitmap: Bitmap? = null,
+    val orientedPreviewLuma: ByteArray? = null,
+    val activeControlTab: EditorControlTab = EditorControlTab.CROP,
+    val isStraightening: Boolean = false,
+    val showGrid: Boolean = true,
+    val nudgeStep: Int = 1,
+    val gradedPreviewBitmap: Bitmap? = null,
+    val isRecomputingPreview: Boolean = false,
+    val activeExportConfig: ExportConfig = ExportConfig(),
+    val defaultExportConfig: ExportConfig = ExportConfig(),
+    val pickerPreferences: PickerPreferences = PickerPreferences(),
+    val batchQueue: BatchQueueState = BatchQueueState(),
+    val batchExportProgress: BatchExportProgress? = null,
+    val batchSummary: BatchSummaryState? = null,
+    val isExporting: Boolean = false,
+    val exportResult: ExportResult? = null,
+    val errorMessage: String? = null
+) {
+    val baseWidth: Int
+        get() = loadedImage?.sourceWidth ?: 0
+
+    val baseHeight: Int
+        get() = loadedImage?.sourceHeight ?: 0
+
+    val hudSourceWidth: Int
+        get() {
+            val loaded = loadedImage ?: return 0
+            return transform.cardinalDimensions(loaded.sourceWidth, loaded.sourceHeight).first
+        }
+
+    val hudSourceHeight: Int
+        get() {
+            val loaded = loadedImage ?: return 0
+            return transform.cardinalDimensions(loaded.sourceWidth, loaded.sourceHeight).second
+        }
+
+    val canvasWidth: Int
+        get() {
+            if (loadedImage == null) return 0
+            return CropGeometry.rotatedCanvasSize(baseWidth, baseHeight, transform.normalizedRotation).first
+        }
+
+    val canvasHeight: Int
+        get() {
+            if (loadedImage == null) return 0
+            return CropGeometry.rotatedCanvasSize(baseWidth, baseHeight, transform.normalizedRotation).second
+        }
+}
+
+class EditorViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val appContext = application.applicationContext
+    private val preferencesRepo = ExportPreferencesRepository(appContext)
+    val badgeRenderer = ParentalAdvisoryRenderer(appContext)
+
+    private val _uiState = MutableStateFlow(EditorUiState())
+    val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
+
+    private val batchExportedResults = LinkedHashMap<Long, ExportResult>()
+    private var previewJob: Job? = null
+    private var transformJob: Job? = null
+    private var loadJob: Job? = null
+    private var batchExportJob: Job? = null
+    @Volatile
+    private var cancelBatchRequested: Boolean = false
+    private var isInteracting: Boolean = false
+    private var straightenAnchorCrop: IntCropSquare? = null
+    private var straightenAnchorAngle: Float = 0f
+
+    init {
+        viewModelScope.launch {
+            preferencesRepo.defaultExportConfig.collect { defaults ->
+                _uiState.update { state ->
+                    val shouldMirrorActive = state.loadedImage == null
+                    state.copy(
+                        defaultExportConfig = defaults,
+                        activeExportConfig = if (shouldMirrorActive) defaults else state.activeExportConfig
+                    )
+                }
+            }
+        }
+        viewModelScope.launch {
+            preferencesRepo.pickerPreferences.collect { pickerPrefs ->
+                _uiState.update { it.copy(pickerPreferences = pickerPrefs) }
+            }
+        }
+    }
+
+    fun loadImage(uri: Uri) {
+        openImages(listOf(uri), appendToQueue = false)
+    }
+
+    fun openImages(uris: List<Uri>, appendToQueue: Boolean = false) {
+        if (uris.isEmpty()) return
+        val state = _uiState.value
+
+        if (appendToQueue && state.loadedImage != null) {
+            val timestamp = currentTimestamp()
+            val withCurrentFlushed = ensureAndFlushCurrentDraft(state, timestamp)
+            val appended = BatchQueueController.appendUris(
+                state = withCurrentFlushed,
+                uris = uris.map { it.toString() },
+                fallbackTimestamp = timestamp
+            )
+            _uiState.update {
+                it.copy(
+                    batchQueue = appended,
+                    batchSummary = null,
+                    exportResult = null,
+                    errorMessage = null
+                )
+            }
+            return
+        }
+
+        // Fresh single or batch session.
+        batchExportJob?.cancel()
+        loadJob?.cancel()
+        transformJob?.cancel()
+        previewJob?.cancel()
+        cancelBatchRequested = false
+        straightenAnchorCrop = null
+        batchExportedResults.clear()
+
+        val sessionQueue = BatchQueueController.startSession(
+            uris = uris.map { it.toString() },
+            sessionTimestamp = currentTimestamp()
+        )
+
+        loadJob = viewModelScope.launch {
+            val defaults = preferencesRepo.defaultExportConfig.first()
+            _uiState.update {
+                it.copy(
+                    batchQueue = sessionQueue,
+                    defaultExportConfig = defaults,
+                    activeExportConfig = defaults,
+                    batchExportProgress = null,
+                    batchSummary = null,
+                    exportResult = null,
+                    errorMessage = null
+                )
+            }
+            loadQueueItemInternal(targetIndex = 0, savePreviousDraft = false)
+        }
+    }
+
+    fun goToPreviousQueueItem() {
+        val state = _uiState.value
+        if (!state.batchQueue.hasPrevious || state.isExporting || state.batchExportProgress != null) return
+        jumpToQueueItem(state.batchQueue.currentIndex - 1)
+    }
+
+    fun goToNextQueueItem() {
+        val state = _uiState.value
+        if (!state.batchQueue.hasNext || state.isExporting || state.batchExportProgress != null) return
+        jumpToQueueItem(state.batchQueue.currentIndex + 1)
+    }
+
+    fun jumpToQueueItem(index: Int) {
+        val state = _uiState.value
+        if (state.isExporting || state.batchExportProgress != null) return
+        if (index !in state.batchQueue.items.indices) return
+        if (index == state.batchQueue.currentIndex && state.loadedImage != null) return
+
+        loadJob?.cancel()
+        transformJob?.cancel()
+        previewJob?.cancel()
+        straightenAnchorCrop = null
+
+        loadJob = viewModelScope.launch {
+            loadQueueItemInternal(targetIndex = index, savePreviousDraft = true)
+        }
+    }
+
+    fun skipCurrentQueueItem() {
+        val state = _uiState.value
+        if (!state.batchQueue.isBatchSession || state.isExporting || state.batchExportProgress != null) return
+
+        val flushed = flushCurrentDraft(state.batchQueue, state)
+        val advance = BatchQueueController.markSkippedAndAdvance(flushed, flushed.currentIndex)
+
+        if (advance.allFinished) {
+            _uiState.update {
+                it.copy(
+                    batchQueue = advance.state,
+                    batchSummary = buildSummary(advance.state)
+                )
+            }
+        } else {
+            _uiState.update { it.copy(batchQueue = advance.state) }
+            loadJob?.cancel()
+            transformJob?.cancel()
+            previewJob?.cancel()
+            straightenAnchorCrop = null
+            loadJob = viewModelScope.launch {
+                loadQueueItemInternal(targetIndex = advance.state.currentIndex, savePreviousDraft = false)
+            }
+        }
+    }
+
+    fun removeQueueItem(index: Int) {
+        val state = _uiState.value
+        if (state.isExporting || state.batchExportProgress != null) return
+        if (index !in state.batchQueue.items.indices) return
+
+        val removed = state.batchQueue.items[index]
+        val wasCurrent = index == state.batchQueue.currentIndex
+        val flushed = if (!wasCurrent) flushCurrentDraft(state.batchQueue, state) else state.batchQueue
+        val nextQueue = BatchQueueController.removeAt(flushed, index)
+        batchExportedResults.remove(removed.id)
+
+        if (nextQueue.items.isEmpty()) {
+            loadJob?.cancel()
+            transformJob?.cancel()
+            previewJob?.cancel()
+            straightenAnchorCrop = null
+            _uiState.update {
+                it.copy(
+                    loadedImage = null,
+                    isLoadingImage = false,
+                    crop = null,
+                    transform = ImageTransform(),
+                    orientedPreviewBitmap = null,
+                    orientedPreviewLuma = null,
+                    gradedPreviewBitmap = null,
+                    batchQueue = nextQueue,
+                    batchSummary = null,
+                    exportResult = null
+                )
+            }
+            return
+        }
+
+        _uiState.update { it.copy(batchQueue = nextQueue) }
+        if (wasCurrent) {
+            loadJob?.cancel()
+            transformJob?.cancel()
+            previewJob?.cancel()
+            straightenAnchorCrop = null
+            loadJob = viewModelScope.launch {
+                loadQueueItemInternal(targetIndex = nextQueue.currentIndex, savePreviousDraft = false)
+            }
+        }
+    }
+
+    private suspend fun loadQueueItemInternal(targetIndex: Int, savePreviousDraft: Boolean) {
+        val currentState = _uiState.value
+        val baseQueue = if (savePreviousDraft) {
+            flushCurrentDraft(currentState.batchQueue, currentState)
+        } else {
+            currentState.batchQueue
+        }
+        val jumpedQueue = BatchQueueController.jumpTo(baseQueue, targetIndex)
+        val item = jumpedQueue.currentItem ?: return
+
+        _uiState.update {
+            it.copy(
+                batchQueue = jumpedQueue,
+                isLoadingImage = true,
+                errorMessage = null,
+                exportResult = null
+            )
+        }
+
+        try {
+            val loaded = ImageLoader.load(appContext, Uri.parse(item.uriString))
+            val restoredTransform = item.transform
+            val baseW = loaded.sourceWidth
+            val baseH = loaded.sourceHeight
+            val restoredCrop = if (item.crop != null) {
+                CropGeometry.clampRotated(item.crop, baseW, baseH, restoredTransform.normalizedRotation)
+            } else {
+                CropGeometry.initialCrop(baseW, baseH)
+            }
+
+            val (orientedBmp, orientedLuma) = withContext(Dispatchers.Default) {
+                val orient = restoredTransform.baseFlipOrientation
+                if (ExifOrientationMapper.isIdentity(orient)) {
+                    loaded.previewBitmap to loaded.previewLuma
+                } else {
+                    val bmp = ImageLoader.applyExifOrientationExact(
+                        input = loaded.previewBitmap,
+                        exifOrientation = orient,
+                        recycleInput = false
+                    )
+                    val (luma, _) = ExifOrientationMapper.transformBytesForward(
+                        rawBytes = loaded.previewLuma,
+                        rawW = loaded.previewBitmap.width,
+                        rawH = loaded.previewBitmap.height,
+                        orientation = orient
+                    )
+                    bmp to luma
+                }
+            }
+
+            val queueWithDraft = BatchQueueController.saveDraft(
+                state = _uiState.value.batchQueue,
+                index = targetIndex,
+                crop = restoredCrop,
+                transform = restoredTransform
+            )
+
+            _uiState.update {
+                it.copy(
+                    loadedImage = loaded,
+                    isLoadingImage = false,
+                    crop = restoredCrop,
+                    transform = restoredTransform,
+                    orientedPreviewBitmap = orientedBmp,
+                    orientedPreviewLuma = orientedLuma,
+                    activeControlTab = EditorControlTab.CROP,
+                    isStraightening = false,
+                    gradedPreviewBitmap = null,
+                    batchQueue = queueWithDraft,
+                    errorMessage = null
+                )
+            }
+
+            recomputeGradedPreview(
+                loaded = loaded,
+                orientedBitmap = orientedBmp,
+                orientedLuma = orientedLuma,
+                transform = restoredTransform,
+                crop = restoredCrop,
+                delayMs = 0L
+            )
+        } catch (t: Throwable) {
+            if (t is CancellationException) throw t
+            val msg = t.message?.takeIf { m -> m.isNotBlank() }
+                ?: "Could not open image. Please try another file."
+            _uiState.update {
+                val failedQueue = if (it.batchQueue.isBatchSession) {
+                    BatchQueueController.markFailed(it.batchQueue, targetIndex, msg)
+                } else {
+                    it.batchQueue
+                }
+                it.copy(
+                    isLoadingImage = false,
+                    batchQueue = failedQueue,
+                    errorMessage = msg
+                )
+            }
+        }
+    }
+
+    fun selectControlTab(tab: EditorControlTab) {
+        _uiState.update { it.copy(activeControlTab = tab) }
+    }
+
+    fun onInteractionStart() {
+        isInteracting = true
+        previewJob?.cancel()
+    }
+
+    fun onCropChanged(newCrop: IntCropSquare) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val clamped = CropGeometry.clampRotated(
+            newCrop,
+            loaded.sourceWidth,
+            loaded.sourceHeight,
+            state.transform.normalizedRotation
+        )
+        _uiState.update { it.copy(crop = clamped) }
+    }
+
+    fun onInteractionEnd() {
+        isInteracting = false
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, crop, delayMs = 90L)
+    }
+
+    fun nudge(direction: NudgeDirection, fromHoldRepeat: Boolean = false) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        val next = CropGeometry.nudgeRotated(
+            crop = crop,
+            direction = direction,
+            stepPx = state.nudgeStep,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight,
+            straightenDegrees = state.transform.normalizedRotation
+        )
+        if (next == crop) return
+        _uiState.update { it.copy(crop = next) }
+        if (!fromHoldRepeat && !isInteracting) {
+            recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, next, delayMs = 50L)
+        }
+    }
+
+    fun toggleNudgeStep() {
+        _uiState.update { state ->
+            state.copy(nudgeStep = if (state.nudgeStep == 1) 10 else 1)
+        }
+    }
+
+    fun centerCrop() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        val centered = CropGeometry.centerPreservingSizeRotated(
+            crop = crop,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight,
+            straightenDegrees = state.transform.normalizedRotation
+        )
+        _uiState.update { it.copy(crop = centered) }
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, centered, delayMs = 0L)
+    }
+
+    fun fitMaxCrop() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val maxCrop = CropGeometry.fitMaxRotated(
+            loaded.sourceWidth,
+            loaded.sourceHeight,
+            state.transform.normalizedRotation
+        )
+        _uiState.update { it.copy(crop = maxCrop) }
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, maxCrop, delayMs = 0L)
+    }
+
+    fun rotateCw() = applyQuarterTurn(
+        actionOrientation = ExifOrientationMapper.ORIENTATION_ROTATE_90,
+        transformUpdater = { it.withRotate90Cw() }
+    )
+
+    fun rotateCcw() = applyQuarterTurn(
+        actionOrientation = ExifOrientationMapper.ORIENTATION_ROTATE_270,
+        transformUpdater = { it.withRotate90Ccw() }
+    )
+
+    fun flipHorizontal() = applyFlipAction(
+        actionOrientation = ExifOrientationMapper.ORIENTATION_FLIP_HORIZONTAL,
+        transformUpdater = { it.withFlipHorizontal() }
+    )
+
+    fun flipVertical() = applyFlipAction(
+        actionOrientation = ExifOrientationMapper.ORIENTATION_FLIP_VERTICAL,
+        transformUpdater = { it.withFlipVertical() }
+    )
+
+    private fun applyQuarterTurn(
+        actionOrientation: Int,
+        transformUpdater: (ImageTransform) -> ImageTransform
+    ) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+
+        straightenAnchorCrop = null
+
+        val prevCanvasW = state.canvasWidth
+        val prevCanvasH = state.canvasHeight
+        val nextTransform = transformUpdater(state.transform)
+        val mappedCrop = ExifOrientationMapper.transformCropSquare(
+            crop = crop,
+            displayW = prevCanvasW,
+            displayH = prevCanvasH,
+            actionOrientation = actionOrientation
+        )
+        val clampedCrop = CropGeometry.clampRotated(
+            crop = mappedCrop,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight,
+            straightenDegrees = nextTransform.normalizedRotation
+        )
+
+        _uiState.update { current ->
+            if (current.loadedImage?.uri != loaded.uri) return@update current
+            current.copy(
+                transform = nextTransform,
+                crop = clampedCrop
+            )
+        }
+
+        recomputeGradedPreview(
+            loaded = loaded,
+            orientedBitmap = orientedBmp,
+            orientedLuma = orientedLuma,
+            transform = nextTransform,
+            crop = clampedCrop,
+            delayMs = 0L
+        )
+    }
+
+    private fun applyFlipAction(
+        actionOrientation: Int,
+        transformUpdater: (ImageTransform) -> ImageTransform
+    ) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val crop = state.crop ?: return
+
+        transformJob?.cancel()
+        previewJob?.cancel()
+        straightenAnchorCrop = null
+
+        val prevCanvasW = state.canvasWidth
+        val prevCanvasH = state.canvasHeight
+        val nextTransform = transformUpdater(state.transform)
+        val mappedCrop = ExifOrientationMapper.transformCropSquare(
+            crop = crop,
+            displayW = prevCanvasW,
+            displayH = prevCanvasH,
+            actionOrientation = actionOrientation
+        )
+        val clampedCrop = CropGeometry.clampRotated(
+            crop = mappedCrop,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight,
+            straightenDegrees = nextTransform.normalizedRotation
+        )
+
+        transformJob = viewModelScope.launch {
+            val (orientedBmp, orientedLuma) = withContext(Dispatchers.Default) {
+                val orient = nextTransform.baseFlipOrientation
+                if (ExifOrientationMapper.isIdentity(orient)) {
+                    loaded.previewBitmap to loaded.previewLuma
+                } else {
+                    val bmp = ImageLoader.applyExifOrientationExact(
+                        input = loaded.previewBitmap,
+                        exifOrientation = orient,
+                        recycleInput = false
+                    )
+                    val (luma, _) = ExifOrientationMapper.transformBytesForward(
+                        rawBytes = loaded.previewLuma,
+                        rawW = loaded.previewBitmap.width,
+                        rawH = loaded.previewBitmap.height,
+                        orientation = orient
+                    )
+                    bmp to luma
+                }
+            }
+
+            _uiState.update { current ->
+                if (current.loadedImage?.uri != loaded.uri) return@update current
+                current.copy(
+                    transform = nextTransform,
+                    crop = clampedCrop,
+                    orientedPreviewBitmap = orientedBmp,
+                    orientedPreviewLuma = orientedLuma,
+                    gradedPreviewBitmap = null
+                )
+            }
+
+            recomputeGradedPreview(
+                loaded = loaded,
+                orientedBitmap = orientedBmp,
+                orientedLuma = orientedLuma,
+                transform = nextTransform,
+                crop = clampedCrop,
+                delayMs = 0L
+            )
+        }
+    }
+
+    fun onStraightenStart() {
+        val state = _uiState.value
+        val crop = state.crop ?: return
+        isInteracting = true
+        previewJob?.cancel()
+        straightenAnchorCrop = crop
+        straightenAnchorAngle = state.transform.normalizedRotation
+        _uiState.update { it.copy(isStraightening = true) }
+    }
+
+    fun onStraightenChanged(rawDegrees: Float) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val anchorCrop = straightenAnchorCrop ?: state.crop ?: return
+        val anchorAngle = if (straightenAnchorCrop != null) straightenAnchorAngle else state.transform.normalizedRotation
+
+        val nextTransform = state.transform.withRotation(rawDegrees, snapToCardinals = true)
+        val nextCrop = CropGeometry.adjustCropForStraightenChange(
+            anchorCrop = anchorCrop,
+            anchorAngle = anchorAngle,
+            newAngle = nextTransform.normalizedRotation,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight
+        )
+        _uiState.update { it.copy(transform = nextTransform, crop = nextCrop) }
+    }
+
+    fun onStraightenEnd() {
+        isInteracting = false
+        straightenAnchorCrop = null
+        val state = _uiState.value
+        _uiState.update { it.copy(isStraightening = false) }
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, crop, delayMs = 90L)
+    }
+
+    fun resetStraighten() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        if (state.transform.isRotationZero) return
+
+        straightenAnchorCrop = null
+        val nextTransform = state.transform.withRotation(0f, snapToCardinals = false)
+        val nextCrop = CropGeometry.adjustCropForStraightenChange(
+            anchorCrop = crop,
+            anchorAngle = state.transform.normalizedRotation,
+            newAngle = 0f,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight
+        )
+        _uiState.update { it.copy(transform = nextTransform, crop = nextCrop) }
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, nextTransform, nextCrop, delayMs = 0L)
+    }
+
+    fun resetTransform() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        transformJob?.cancel()
+        previewJob?.cancel()
+        straightenAnchorCrop = null
+
+        val identity = ImageTransform()
+        val initialCrop = CropGeometry.initialCrop(loaded.sourceWidth, loaded.sourceHeight)
+        _uiState.update {
+            it.copy(
+                transform = identity,
+                crop = initialCrop,
+                orientedPreviewBitmap = loaded.previewBitmap,
+                orientedPreviewLuma = loaded.previewLuma,
+                isStraightening = false
+            )
+        }
+        recomputeGradedPreview(
+            loaded = loaded,
+            orientedBitmap = loaded.previewBitmap,
+            orientedLuma = loaded.previewLuma,
+            transform = identity,
+            crop = initialCrop,
+            delayMs = 0L
+        )
+    }
+
+    fun toggleGrid() {
+        _uiState.update { it.copy(showGrid = !it.showGrid) }
+    }
+
+    fun updateActiveExportConfig(config: ExportConfig) {
+        _uiState.update { it.copy(activeExportConfig = config) }
+    }
+
+    fun saveSettings(exportConfig: ExportConfig, pickerPreferences: PickerPreferences) {
+        viewModelScope.launch {
+            preferencesRepo.saveSettings(exportConfig, pickerPreferences)
+            _uiState.update {
+                it.copy(
+                    defaultExportConfig = exportConfig,
+                    activeExportConfig = exportConfig,
+                    pickerPreferences = pickerPreferences
+                )
+            }
+        }
+    }
+
+    fun saveDefaultExportConfig(config: ExportConfig) {
+        viewModelScope.launch {
+            preferencesRepo.saveDefaults(config)
+            _uiState.update {
+                it.copy(
+                    defaultExportConfig = config,
+                    activeExportConfig = config
+                )
+            }
+        }
+    }
+
+    fun exportCurrentCover() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val crop = state.crop ?: return
+        if (state.isExporting || state.batchExportProgress != null) return
+
+        val isBatch = state.batchQueue.isBatchSession
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isExporting = true, errorMessage = null) }
+            try {
+                if (!isBatch) {
+                    val result = ExportPipeline.export(
+                        context = appContext,
+                        loaded = loaded,
+                        crop = crop,
+                        config = state.activeExportConfig,
+                        badgeRenderer = badgeRenderer,
+                        transform = state.transform
+                    )
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            exportResult = result
+                        )
+                    }
+                    return@launch
+                }
+
+                // Batch mode: flush draft, export with collision-safe sequence, auto-advance.
+                val flushedQueue = flushCurrentDraft(state.batchQueue, state)
+                val currentIdx = flushedQueue.currentIndex
+                val currentDraft = flushedQueue.items.getOrNull(currentIdx) ?: run {
+                    _uiState.update { it.copy(isExporting = false) }
+                    return@launch
+                }
+
+                val result = ExportPipeline.export(
+                    context = appContext,
+                    metadata = loaded.toMetadata(),
+                    crop = crop,
+                    config = state.activeExportConfig,
+                    badgeRenderer = badgeRenderer,
+                    transform = state.transform,
+                    batchTimestamp = flushedQueue.sessionTimestamp.ifBlank { currentTimestamp() },
+                    batchSequence = flushedQueue.nextSequenceNumber,
+                    previewMaxEdge = BATCH_THUMB_MAX_EDGE
+                )
+
+                batchExportedResults[currentDraft.id] = result
+                val advance = BatchQueueController.markExportedAndAdvance(
+                    state = flushedQueue,
+                    index = currentIdx,
+                    exportedUriString = result.uri.toString(),
+                    displayName = result.displayName,
+                    sidePx = result.sidePx,
+                    format = result.format,
+                    fileSizeBytes = result.fileSizeBytes
+                )
+
+                if (advance.allFinished) {
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            batchQueue = advance.state,
+                            batchSummary = buildSummary(advance.state)
+                        )
+                    }
+                } else {
+                    _uiState.update {
+                        it.copy(
+                            isExporting = false,
+                            batchQueue = advance.state
+                        )
+                    }
+                    loadQueueItemInternal(targetIndex = advance.state.currentIndex, savePreviousDraft = false)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                val msg = t.message?.takeIf { m -> m.isNotBlank() }
+                    ?: "Export failed. Please try again."
+                _uiState.update {
+                    val nextQueue = if (it.batchQueue.isBatchSession) {
+                        BatchQueueController.markFailed(it.batchQueue, it.batchQueue.currentIndex, msg)
+                    } else {
+                        it.batchQueue
+                    }
+                    it.copy(
+                        isExporting = false,
+                        batchQueue = nextQueue,
+                        errorMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    fun exportAllRemaining() {
+        val state = _uiState.value
+        if (state.isExporting || state.batchExportProgress != null) return
+        if (!state.batchQueue.isBatchSession) {
+            exportCurrentCover()
+            return
+        }
+
+        val flushedQueue = flushCurrentDraft(state.batchQueue, state)
+        val pending = BatchQueueController.pendingIndices(flushedQueue)
+        if (pending.isEmpty()) {
+            _uiState.update {
+                it.copy(
+                    batchQueue = flushedQueue,
+                    batchSummary = buildSummary(flushedQueue)
+                )
+            }
+            return
+        }
+
+        val exportConfig = state.activeExportConfig
+        val currentLoaded = state.loadedImage
+        cancelBatchRequested = false
+
+        batchExportJob = viewModelScope.launch {
+            var workingQueue = flushedQueue
+            var exportedCount = 0
+            var failedCount = 0
+            val total = pending.size
+
+            _uiState.update {
+                it.copy(
+                    batchQueue = workingQueue,
+                    errorMessage = null,
+                    batchExportProgress = BatchExportProgress(
+                        currentItemNumber = pending.first() + 1,
+                        completed = 0,
+                        total = total,
+                        exportedCount = 0,
+                        failedCount = 0
+                    )
+                )
+            }
+
+            try {
+                for ((step, idx) in pending.withIndex()) {
+                    if (cancelBatchRequested) break
+                    val draft = workingQueue.items.getOrNull(idx) ?: continue
+
+                    _uiState.update {
+                        it.copy(
+                            batchExportProgress = BatchExportProgress(
+                                currentItemNumber = idx + 1,
+                                completed = step,
+                                total = total,
+                                exportedCount = exportedCount,
+                                failedCount = failedCount,
+                                isCancelling = cancelBatchRequested
+                            )
+                        )
+                    }
+
+                    try {
+                        val metadata = if (idx == workingQueue.currentIndex && currentLoaded != null) {
+                            currentLoaded.toMetadata()
+                        } else {
+                            ImageLoader.loadMetadataOnly(appContext, Uri.parse(draft.uriString))
+                        }
+                        val itemTransform = draft.transform
+                        val itemCrop = draft.crop ?: CropGeometry.initialCrop(metadata.sourceWidth, metadata.sourceHeight)
+
+                        val result = ExportPipeline.export(
+                            context = appContext,
+                            metadata = metadata,
+                            crop = itemCrop,
+                            config = exportConfig,
+                            badgeRenderer = badgeRenderer,
+                            transform = itemTransform,
+                            batchTimestamp = workingQueue.sessionTimestamp.ifBlank { currentTimestamp() },
+                            batchSequence = workingQueue.nextSequenceNumber,
+                            previewMaxEdge = BATCH_THUMB_MAX_EDGE
+                        )
+                        batchExportedResults[draft.id] = result
+                        workingQueue = BatchQueueController.markExportedInPlace(
+                            state = workingQueue,
+                            index = idx,
+                            exportedUriString = result.uri.toString(),
+                            displayName = result.displayName,
+                            sidePx = result.sidePx,
+                            format = result.format,
+                            fileSizeBytes = result.fileSizeBytes
+                        )
+                        exportedCount++
+                    } catch (t: Throwable) {
+                        if (t is CancellationException) throw t
+                        val errMsg = t.message?.takeIf { m -> m.isNotBlank() } ?: "Export failed"
+                        workingQueue = BatchQueueController.markFailed(workingQueue, idx, errMsg)
+                        failedCount++
+                    }
+                }
+            } finally {
+                val cancelled = cancelBatchRequested
+                cancelBatchRequested = false
+                val remainingPending = BatchQueueController.pendingIndices(workingQueue)
+
+                _uiState.update {
+                    it.copy(
+                        batchQueue = workingQueue,
+                        batchExportProgress = null,
+                        batchSummary = if (cancelled && remainingPending.isNotEmpty() && exportedCount == 0 && failedCount == 0) {
+                            null
+                        } else {
+                            buildSummary(workingQueue)
+                        }
+                    )
+                }
+
+                if (cancelled && remainingPending.isNotEmpty()) {
+                    loadQueueItemInternal(targetIndex = remainingPending.first(), savePreviousDraft = false)
+                }
+            }
+        }
+    }
+
+    fun cancelBatchExport() {
+        if (_uiState.value.batchExportProgress == null) return
+        cancelBatchRequested = true
+        _uiState.update { state ->
+            state.copy(
+                batchExportProgress = state.batchExportProgress?.copy(isCancelling = true)
+            )
+        }
+    }
+
+    fun dismissBatchSummary() {
+        _uiState.update { it.copy(batchSummary = null) }
+    }
+
+    fun dismissExportResult() {
+        _uiState.update { it.copy(exportResult = null) }
+    }
+
+    fun showMessage(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    fun clearError() {
+        _uiState.update { it.copy(errorMessage = null) }
+    }
+
+    private fun ensureAndFlushCurrentDraft(state: EditorUiState, fallbackTimestamp: String): BatchQueueState {
+        val loaded = state.loadedImage ?: return state.batchQueue
+        val crop = state.crop ?: return state.batchQueue
+        val ensured = if (state.batchQueue.items.isEmpty()) {
+            BatchQueueController.startSession(listOf(loaded.uri.toString()), fallbackTimestamp)
+        } else {
+            state.batchQueue
+        }
+        return BatchQueueController.saveDraft(
+            state = ensured,
+            index = ensured.currentIndex,
+            crop = crop,
+            transform = state.transform
+        )
+    }
+
+    private fun flushCurrentDraft(queue: BatchQueueState, state: EditorUiState): BatchQueueState {
+        val crop = state.crop ?: return queue
+        return BatchQueueController.saveDraft(
+            state = queue,
+            index = queue.currentIndex,
+            crop = crop,
+            transform = state.transform
+        )
+    }
+
+    private fun buildSummary(queue: BatchQueueState): BatchSummaryState {
+        val results = queue.items.mapNotNull { batchExportedResults[it.id] }
+        val failed = queue.items.mapIndexedNotNull { idx, item ->
+            if (item.status == com.noircover.app.core.BatchItemStatus.FAILED) {
+                (idx + 1) to (item.errorMessage ?: "Export failed")
+            } else {
+                null
+            }
+        }
+        return BatchSummaryState(
+            results = results,
+            totalCount = queue.totalCount,
+            skippedCount = queue.skippedCount,
+            failedItems = failed
+        )
+    }
+
+    private fun currentTimestamp(): String = LocalDateTime.now().format(SESSION_TIMESTAMP_FMT)
+
+    /**
+     * Recomputes crop-scoped adaptive B&W grading on the oriented preview luma buffer.
+     * During drag/resize/hold/straighten, the previous gradedPreviewBitmap remains visible for instant 60/120fps motion.
+     */
+    private fun recomputeGradedPreview(
+        loaded: LoadedSourceImage,
+        orientedBitmap: Bitmap,
+        orientedLuma: ByteArray,
+        transform: ImageTransform,
+        crop: IntCropSquare,
+        delayMs: Long
+    ) {
+        previewJob?.cancel()
+        previewJob = viewModelScope.launch {
+            if (delayMs > 0L) delay(delayMs)
+            _uiState.update { it.copy(isRecomputingPreview = true) }
+
+            val graded = withContext(Dispatchers.Default) {
+                val pw = orientedBitmap.width
+                val ph = orientedBitmap.height
+                val stats = AutoBwProcessor.analyzeRotatedRegion(
+                    luma = orientedLuma,
+                    previewW = pw,
+                    previewH = ph,
+                    baseW = loaded.sourceWidth,
+                    baseH = loaded.sourceHeight,
+                    crop = crop,
+                    straightenDegrees = transform.normalizedRotation
+                )
+                val lut = AutoBwProcessor.buildToneLut(stats)
+                val bwPixels = AutoBwProcessor.applyLutAndClarity(
+                    luma = orientedLuma,
+                    width = pw,
+                    height = ph,
+                    lut = lut,
+                    stats = stats,
+                    includeClarity = true
+                )
+                Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888).apply {
+                    setPixels(bwPixels, 0, pw, 0, 0, pw, ph)
+                }
+            }
+
+            _uiState.update { state ->
+                if (state.loadedImage?.uri == loaded.uri && state.orientedPreviewBitmap === orientedBitmap) {
+                    state.copy(
+                        gradedPreviewBitmap = graded,
+                        isRecomputingPreview = false
+                    )
+                } else {
+                    state.copy(isRecomputingPreview = false)
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val BATCH_THUMB_MAX_EDGE = 192
+        private val SESSION_TIMESTAMP_FMT = DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss")
+    }
+}
