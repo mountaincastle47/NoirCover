@@ -992,6 +992,45 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(exportResult = null) }
     }
 
+    fun closeEditor() {
+        val state = _uiState.value
+        if (state.isExporting || state.batchExportProgress != null) return
+
+        loadJob?.cancel()
+        loadJob = null
+        transformJob?.cancel()
+        transformJob = null
+        previewJob?.cancel()
+        previewJob = null
+        cancelBatchRequested = false
+        isInteracting = false
+        straightenAnchorCrop = null
+        straightenAnchorAngle = 0f
+        batchExportedResults.clear()
+
+        _uiState.update { current ->
+            current.copy(
+                loadedImage = null,
+                isLoadingImage = false,
+                crop = null,
+                transform = ImageTransform(),
+                orientedPreviewBitmap = null,
+                orientedPreviewLuma = null,
+                activeControlTab = EditorControlTab.CROP,
+                isStraightening = false,
+                gradedPreviewBitmap = null,
+                isRecomputingPreview = false,
+                activeExportConfig = current.defaultExportConfig,
+                batchQueue = BatchQueueState(),
+                batchExportProgress = null,
+                batchSummary = null,
+                isExporting = false,
+                exportResult = null,
+                errorMessage = null
+            )
+        }
+    }
+
     fun showMessage(message: String) {
         _uiState.update { it.copy(errorMessage = message) }
     }

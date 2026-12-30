@@ -1,5 +1,6 @@
 package com.noircover.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridOff
 import androidx.compose.material.icons.rounded.GridOn
@@ -30,12 +32,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -47,8 +52,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.noircover.app.core.BackNavigationAction
+import com.noircover.app.core.BackNavigationGuard
 import com.noircover.app.core.BatchItemStatus
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import com.noircover.app.data.ExportResult
 import com.noircover.app.data.PickerPreferences
 import com.noircover.app.data.PrimaryPickerMode
@@ -79,6 +90,13 @@ fun MainScreen(
     var showSettings by remember { mutableStateOf(false) }
     var installedGalleries by remember { mutableStateOf<List<ExternalGalleryApp>>(emptyList()) }
     var showQueueOverview by remember { mutableStateOf(false) }
+    var showLeaveEditorDialog by remember { mutableStateOf(false) }
+    var isExitArmed by remember { mutableStateOf(false) }
+    var exitArmToken by remember { mutableIntStateOf(0) }
+
+    val isBusyExporting = state.isExporting || state.batchExportProgress != null
+    val hasActiveEditor = state.loadedImage != null || state.batchQueue.isBatchSession
+    val interceptBack = isBusyExporting || hasActiveEditor || state.isLoadingImage || !isExitArmed
 
     LaunchedEffect(state.errorMessage) {
         val msg = state.errorMessage ?: return@LaunchedEffect
@@ -92,7 +110,60 @@ fun MainScreen(
         }
     }
 
-    val isBusyExporting = state.isExporting || state.batchExportProgress != null
+    LaunchedEffect(hasActiveEditor, state.isLoadingImage, showSettings) {
+        if (hasActiveEditor || state.isLoadingImage || showSettings) {
+            isExitArmed = false
+            exitArmToken = 0
+        }
+    }
+
+    LaunchedEffect(hasActiveEditor) {
+        if (!hasActiveEditor) {
+            showLeaveEditorDialog = false
+        }
+    }
+
+    LaunchedEffect(exitArmToken) {
+        if (exitArmToken == 0) return@LaunchedEffect
+        val snackbarJob = launch {
+            snackbarHostState.currentSnackbarData?.dismiss()
+            snackbarHostState.showSnackbar(
+                message = EXIT_SNACKBAR_MESSAGE,
+                duration = SnackbarDuration.Indefinite
+            )
+        }
+        try {
+            delay(BackNavigationGuard.DOUBLE_BACK_EXIT_WINDOW_MS)
+        } finally {
+            isExitArmed = false
+            if (snackbarHostState.currentSnackbarData?.visuals?.message == EXIT_SNACKBAR_MESSAGE) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+            }
+            snackbarJob.cancel()
+        }
+    }
+
+    BackHandler(enabled = interceptBack) {
+        when (
+            BackNavigationGuard.resolveBackAction(
+                isExporting = state.isExporting,
+                isBatchExporting = state.batchExportProgress != null,
+                hasLoadedImage = state.loadedImage != null,
+                isBatchSession = state.batchQueue.isBatchSession,
+                isLoadingImage = state.isLoadingImage,
+                isExitArmed = isExitArmed
+            )
+        ) {
+            BackNavigationAction.IGNORE_BUSY_EXPORT -> Unit
+            BackNavigationAction.PROMPT_LEAVE_EDITOR -> showLeaveEditorDialog = true
+            BackNavigationAction.CANCEL_LOADING_TO_HOME -> viewModel.closeEditor()
+            BackNavigationAction.ARM_EXIT_AND_NOTIFY -> {
+                isExitArmed = true
+                exitArmToken++
+            }
+            BackNavigationAction.ALLOW_SYSTEM_EXIT -> Unit
+        }
+    }
 
     Scaffold(
         modifier = Modifier
@@ -113,17 +184,32 @@ fun MainScreen(
                     .fillMaxWidth()
                     .height(50.dp)
                     .background(StudioColors.Surface)
-                    .padding(start = 16.dp, end = 6.dp),
+                    .padding(start = if (hasActiveEditor) 4.dp else 16.dp, end = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    text = "NOIRCOVER",
-                    color = StudioColors.TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Black,
-                    letterSpacing = 1.6.sp
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (hasActiveEditor) {
+                        IconButton(
+                            onClick = { showLeaveEditorDialog = true },
+                            enabled = !isBusyExporting
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back to start screen",
+                                tint = if (isBusyExporting) StudioColors.TextSecondary else StudioColors.TextPrimary,
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "NOIRCOVER",
+                        color = StudioColors.TextPrimary,
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 1.6.sp
+                    )
+                }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = { onPickPrimary(false) }) {
@@ -355,6 +441,99 @@ fun MainScreen(
             },
             onDismiss = viewModel::dismissExportResult
         )
+    }
+
+    if (showLeaveEditorDialog && hasActiveEditor && !isBusyExporting) {
+        LeaveEditorDialog(
+            message = BackNavigationGuard.leaveEditorMessage(
+                isBatchSession = state.batchQueue.isBatchSession,
+                totalCount = state.batchQueue.totalCount,
+                pendingCount = state.batchQueue.pendingCount
+            ),
+            onStay = { showLeaveEditorDialog = false },
+            onLeave = {
+                showLeaveEditorDialog = false
+                showQueueOverview = false
+                isExitArmed = false
+                exitArmToken = 0
+                viewModel.closeEditor()
+            }
+        )
+    }
+}
+
+private const val EXIT_SNACKBAR_MESSAGE = "Press back again to exit"
+
+@Composable
+private fun LeaveEditorDialog(
+    message: String,
+    onStay: () -> Unit,
+    onLeave: () -> Unit
+) {
+    Dialog(
+        onDismissRequest = onStay,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp),
+            shape = RoundedCornerShape(16.dp),
+            color = StudioColors.Surface,
+            border = BorderStroke(1.dp, StudioColors.Outline)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Text(
+                    text = "Leave editor?",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = message,
+                    color = StudioColors.TextSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 19.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onStay,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, StudioColors.Outline),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = StudioColors.SurfaceVariant,
+                            contentColor = StudioColors.TextPrimary
+                        )
+                    ) {
+                        Text("Stay", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                    Button(
+                        onClick = onLeave,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(44.dp),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = StudioColors.TextPrimary,
+                            contentColor = StudioColors.Background
+                        )
+                    ) {
+                        Text("Leave to Home", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    }
+                }
+            }
+        }
     }
 }
 
