@@ -736,6 +736,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun onTapSelectPoint(pointBaseNorm: NormPoint) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        subjectJob?.cancel()
+        _uiState.update { it.copy(isDetectingSubject = true, subjectNotFound = false) }
+        subjectJob = viewModelScope.launch {
+            val result = subjectSegmenter.segmentFromTap(
+                sourceBitmap = loaded.previewBitmap,
+                tapBaseNorm = pointBaseNorm,
+                cacheKey = loaded.uri
+            )
+            applyInteractiveSubjectResult(loaded, result)
+        }
+    }
+
     fun onCircleSelectDrawn(polygonBaseNorm: List<NormPoint>) {
         val state = _uiState.value
         val loaded = state.loadedImage ?: return
@@ -748,47 +763,54 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 polygonBaseNorm = polygonBaseNorm,
                 cacheKey = loaded.uri
             )
-            val current = _uiState.value
-            if (current.loadedImage?.uri != loaded.uri) return@launch
-            if (result == null || result.mask.isEmpty()) {
-                _uiState.update { it.copy(isDetectingSubject = false, subjectNotFound = true) }
-                return@launch
-            }
-            val overlay = withContext(Dispatchers.Default) { buildSubjectOverlayBitmap(result.mask) }
-            val metrics = SubjectMaskGeometry.computeMetricsInRotatedCanvas(
-                mask = result.mask,
+            applyInteractiveSubjectResult(loaded, result)
+        }
+    }
+
+    private suspend fun applyInteractiveSubjectResult(
+        loaded: LoadedSourceImage,
+        result: com.noircover.app.imaging.SubjectDetectionResult?
+    ) {
+        val current = _uiState.value
+        if (current.loadedImage?.uri != loaded.uri) return
+        if (result == null || result.mask.isEmpty()) {
+            _uiState.update { it.copy(isDetectingSubject = false, subjectNotFound = true) }
+            return
+        }
+        val overlay = withContext(Dispatchers.Default) { buildSubjectOverlayBitmap(result.mask) }
+        val metrics = SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+            mask = result.mask,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight,
+            transform = current.transform
+        )
+        val nextCrop = if (current.subjectEnabled && metrics != null && current.crop != null) {
+            SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                crop = current.crop,
+                metrics = metrics,
+                anchor = current.subjectAnchor,
                 baseW = loaded.sourceWidth,
                 baseH = loaded.sourceHeight,
-                transform = current.transform
+                rotationDegrees = current.transform.normalizedRotation
             )
-            val nextCrop = if (current.subjectEnabled && metrics != null && current.crop != null) {
-                SubjectMaskGeometry.centerOnSubjectPreservingSize(
-                    crop = current.crop,
-                    metrics = metrics,
-                    anchor = current.subjectAnchor,
-                    baseW = loaded.sourceWidth,
-                    baseH = loaded.sourceHeight,
-                    rotationDegrees = current.transform.normalizedRotation
-                )
-            } else {
-                current.crop
-            }
-            _uiState.update {
-                it.copy(
-                    subjectMask = result.mask,
-                    subjectOverlayBitmap = overlay,
-                    subjectMetrics = metrics,
-                    subjectEngine = result.engine,
-                    subjectNotFound = metrics == null,
-                    isDetectingSubject = false,
-                    crop = nextCrop
-                )
-            }
-            if (nextCrop != null && nextCrop != current.crop) {
-                val orientedBmp = current.orientedPreviewBitmap ?: loaded.previewBitmap
-                val orientedLuma = current.orientedPreviewLuma ?: loaded.previewLuma
-                recomputeGradedPreview(loaded, orientedBmp, orientedLuma, current.transform, nextCrop, delayMs = 0L)
-            }
+        } else {
+            current.crop
+        }
+        _uiState.update {
+            it.copy(
+                subjectMask = result.mask,
+                subjectOverlayBitmap = overlay,
+                subjectMetrics = metrics,
+                subjectEngine = result.engine,
+                subjectNotFound = metrics == null,
+                isDetectingSubject = false,
+                crop = nextCrop
+            )
+        }
+        if (nextCrop != null && nextCrop != current.crop) {
+            val orientedBmp = current.orientedPreviewBitmap ?: loaded.previewBitmap
+            val orientedLuma = current.orientedPreviewLuma ?: loaded.previewLuma
+            recomputeGradedPreview(loaded, orientedBmp, orientedLuma, current.transform, nextCrop, delayMs = 0L)
         }
     }
 
@@ -823,6 +845,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     suspend fun autoDetectMaskForRefine(): SubjectMask? {
         val loaded = _uiState.value.loadedImage ?: return null
         return subjectSegmenter.detectMainSubject(loaded.previewBitmap, loaded.uri)?.mask
+    }
+
+    suspend fun magicTapForRefine(
+        existingMask: SubjectMask?,
+        tapBaseNorm: NormPoint,
+        mode: MaskCombineMode
+    ): SubjectMask? {
+        val loaded = _uiState.value.loadedImage ?: return null
+        val res = subjectSegmenter.segmentFromTap(
+            sourceBitmap = loaded.previewBitmap,
+            tapBaseNorm = tapBaseNorm,
+            cacheKey = loaded.uri
+        ) ?: return null
+        return SubjectMaskGeometry.combineMasks(existingMask, res.mask, mode)
     }
 
     suspend fun magicCircleForRefine(

@@ -12,11 +12,13 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -81,6 +83,7 @@ fun CropStudioCanvas(
     subjectOverlayBitmap: Bitmap?,
     subjectAnchorCanvasPoint: Offset?,
     isCircleSelectMode: Boolean,
+    onTapSelect: (NormPoint) -> Unit,
     onCircleDrawn: (List<NormPoint>) -> Unit,
     badgeRenderer: ParentalAdvisoryRenderer,
     onInteractionStart: () -> Unit,
@@ -104,6 +107,13 @@ fun CropStudioCanvas(
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
     var liveCirclePts by remember { mutableStateOf<List<Offset>>(emptyList()) }
+    var liveTapIndicator by remember { mutableStateOf<Offset?>(null) }
+    LaunchedEffect(liveTapIndicator) {
+        if (liveTapIndicator != null) {
+            delay(450L)
+            liveTapIndicator = null
+        }
+    }
 
     val currentCrop by rememberUpdatedState(crop)
     val currentBaseW by rememberUpdatedState(baseWidth)
@@ -111,6 +121,7 @@ fun CropStudioCanvas(
     val currentFlip by rememberUpdatedState(isFlippedHorizontal)
     val currentAngle by rememberUpdatedState(straightenDegrees)
     val currentCircleMode by rememberUpdatedState(isCircleSelectMode)
+    val currentOnTapSelect by rememberUpdatedState(onTapSelect)
     val currentOnCircleDrawn by rememberUpdatedState(onCircleDrawn)
     val currentOnStart by rememberUpdatedState(onInteractionStart)
     val currentOnChange by rememberUpdatedState(onCropChanged)
@@ -185,7 +196,9 @@ fun CropStudioCanvas(
                         val rotRect = computeImageRect(canvasSize, rotW, rotH)
                         if (rotRect.width <= 0f || rotRect.height <= 0f) return@awaitEachGesture
 
-                        // Circle-to-Select mode intercepts 1-finger drag to draw a rough selection loop.
+                        // Circle/Tap-to-Select mode intercepts 1-finger gestures:
+                        // - Quick tap (< 12dp drag) -> instant SlimSAM Tap-to-Select
+                        // - Dragged loop (>= 12dp span) -> SlimSAM Box + Points Circle-to-Select
                         if (currentCircleMode) {
                             val pts = ArrayList<Offset>(64)
                             pts.add(down.position)
@@ -199,29 +212,36 @@ fun CropStudioCanvas(
                                     liveCirclePts = pts.toList()
                                     pressed[0].consume()
                                 }
-                                if (pts.size >= 3) {
-                                    var minX = Float.POSITIVE_INFINITY
-                                    var minY = Float.POSITIVE_INFINITY
-                                    var maxX = Float.NEGATIVE_INFINITY
-                                    var maxY = Float.NEGATIVE_INFINITY
-                                    for (p in pts) {
-                                        if (p.x < minX) minX = p.x
-                                        if (p.y < minY) minY = p.y
-                                        if (p.x > maxX) maxX = p.x
-                                        if (p.y > maxY) maxY = p.y
+                                var minX = Float.POSITIVE_INFINITY
+                                var minY = Float.POSITIVE_INFINITY
+                                var maxX = Float.NEGATIVE_INFINITY
+                                var maxY = Float.NEGATIVE_INFINITY
+                                for (p in pts) {
+                                    if (p.x < minX) minX = p.x
+                                    if (p.y < minY) minY = p.y
+                                    if (p.x > maxX) maxX = p.x
+                                    if (p.y > maxY) maxY = p.y
+                                }
+                                val transform = ImageTransform(
+                                    isFlippedHorizontal = currentFlip,
+                                    rotationDegrees = angle
+                                )
+                                val span = hypot(maxX - minX, maxY - minY)
+                                if (span < minCircleSpanPx) {
+                                    if (rotRect.contains(down.position)) {
+                                        val rx = (down.position.x - rotRect.left) * (rotW.toDouble() / rotRect.width.toDouble())
+                                        val ry = (down.position.y - rotRect.top) * (rotH.toDouble() / rotRect.height.toDouble())
+                                        val tapNorm = SubjectMaskGeometry.rotatedCanvasToBaseNorm(rx, ry, bw, bh, transform)
+                                        liveTapIndicator = down.position
+                                        currentOnTapSelect(tapNorm)
                                     }
-                                    if (hypot(maxX - minX, maxY - minY) >= minCircleSpanPx) {
-                                        val transform = ImageTransform(
-                                            isFlippedHorizontal = currentFlip,
-                                            rotationDegrees = angle
-                                        )
-                                        val normPts = pts.map { p ->
-                                            val rx = (p.x - rotRect.left) * (rotW.toDouble() / rotRect.width.toDouble())
-                                            val ry = (p.y - rotRect.top) * (rotH.toDouble() / rotRect.height.toDouble())
-                                            SubjectMaskGeometry.rotatedCanvasToBaseNorm(rx, ry, bw, bh, transform)
-                                        }
-                                        currentOnCircleDrawn(normPts)
+                                } else if (pts.size >= 3) {
+                                    val normPts = pts.map { p ->
+                                        val rx = (p.x - rotRect.left) * (rotW.toDouble() / rotRect.width.toDouble())
+                                        val ry = (p.y - rotRect.top) * (rotH.toDouble() / rotRect.height.toDouble())
+                                        SubjectMaskGeometry.rotatedCanvasToBaseNorm(rx, ry, bw, bh, transform)
                                     }
+                                    currentOnCircleDrawn(normPts)
                                 }
                             } finally {
                                 liveCirclePts = emptyList()
@@ -571,6 +591,26 @@ fun CropStudioCanvas(
                     )
                 )
             }
+
+            // 7. Brief cyan tap ring feedback for Tap-to-Select.
+            liveTapIndicator?.let { tapPt ->
+                drawCircle(
+                    color = StudioColors.SubjectCyan.copy(alpha = 0.25f),
+                    radius = 18.dp.toPx(),
+                    center = tapPt
+                )
+                drawCircle(
+                    color = StudioColors.SubjectCyan,
+                    radius = 18.dp.toPx(),
+                    center = tapPt,
+                    style = Stroke(width = 2.dp.toPx())
+                )
+                drawCircle(
+                    color = StudioColors.SubjectCyan,
+                    radius = 3.5.dp.toPx(),
+                    center = tapPt
+                )
+            }
         }
 
         if (isCircleSelectMode) {
@@ -584,7 +624,7 @@ fun CropStudioCanvas(
                     .padding(horizontal = 12.dp, vertical = 4.dp)
             ) {
                 Text(
-                    text = "Draw a circle around the object",
+                    text = "Tap or circle an object",
                     color = StudioColors.SubjectCyan,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold

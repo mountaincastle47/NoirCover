@@ -20,16 +20,12 @@ android {
         applicationId = "com.noircover.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
-
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-        }
+        versionCode = 4
+        versionName = "1.3.0"
     }
 
     androidResources {
-        noCompress += "tflite"
+        noCompress += "onnx"
     }
 
     signingConfigs {
@@ -56,6 +52,9 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            ndk {
+                abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -82,9 +81,7 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.4.0")
     implementation("com.caverock:androidsvg-aar:1.4")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
-    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-play-services:1.8.1")
-    implementation("com.google.android.gms:play-services-mlkit-subject-segmentation:16.0.0-beta1")
-    implementation("com.google.mediapipe:tasks-vision:0.10.29")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.24.3")
 
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")

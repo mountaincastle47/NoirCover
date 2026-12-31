@@ -109,6 +109,7 @@ fun RefineMaskDialog(
     maskWidth: Int,
     maskHeight: Int,
     onAutoDetect: suspend () -> SubjectMask?,
+    onMagicTapSegment: suspend (SubjectMask?, NormPoint, MaskCombineMode) -> SubjectMask?,
     onMagicCircleSegment: suspend (SubjectMask?, List<NormPoint>, MaskCombineMode) -> SubjectMask?,
     onDismiss: () -> Unit,
     onApply: (SubjectMask?, Boolean) -> Unit
@@ -420,25 +421,37 @@ fun RefineMaskDialog(
                                             workingBrushMask?.let { finalBuf ->
                                                 pushMask(SubjectMask(maskWidth, maskHeight, finalBuf))
                                             }
-                                        } else if (drawnScreenPts.size >= 3) {
-                                            val normPts = drawnScreenPts.map {
-                                                screenToBaseNorm(it, baseRect, curZoom, curPan)
+                                        } else if (toolAtDown == RefineTool.MAGIC_CIRCLE && drawnScreenPts.isNotEmpty()) {
+                                            var minX = Float.POSITIVE_INFINITY
+                                            var minY = Float.POSITIVE_INFINITY
+                                            var maxX = Float.NEGATIVE_INFINITY
+                                            var maxY = Float.NEGATIVE_INFINITY
+                                            for (p in drawnScreenPts) {
+                                                if (p.x < minX) minX = p.x
+                                                if (p.y < minY) minY = p.y
+                                                if (p.x > maxX) maxX = p.x
+                                                if (p.y > maxY) maxY = p.y
                                             }
-                                            if (toolAtDown == RefineTool.MANUAL_LASSO) {
-                                                val maskPts = normPts.map {
-                                                    (it.x * maskWidth) to (it.y * maskHeight)
+                                            val span = hypot(maxX - minX, maxY - minY)
+                                            val modeSnapshot = curCombineMode
+                                            val baseSnapshot = curMask?.clone()
+                                            if (span < 28f) {
+                                                val tapNorm = screenToBaseNorm(down.position, baseRect, curZoom, curPan)
+                                                scope.launch {
+                                                    isProcessing = true
+                                                    try {
+                                                        val seg = onMagicTapSegment(baseSnapshot, tapNorm, modeSnapshot)
+                                                        if (seg != null) {
+                                                            pushMask(seg)
+                                                        }
+                                                    } finally {
+                                                        isProcessing = false
+                                                    }
                                                 }
-                                                val updated = SubjectMaskGeometry.applyPolygonLasso(
-                                                    base = curMask,
-                                                    width = maskWidth,
-                                                    height = maskHeight,
-                                                    polygonMaskPts = maskPts,
-                                                    mode = curCombineMode
-                                                )
-                                                pushMask(updated)
-                                            } else {
-                                                val modeSnapshot = curCombineMode
-                                                val baseSnapshot = curMask?.clone()
+                                            } else if (drawnScreenPts.size >= 3) {
+                                                val normPts = drawnScreenPts.map {
+                                                    screenToBaseNorm(it, baseRect, curZoom, curPan)
+                                                }
                                                 scope.launch {
                                                     isProcessing = true
                                                     try {
@@ -451,6 +464,21 @@ fun RefineMaskDialog(
                                                     }
                                                 }
                                             }
+                                        } else if (drawnScreenPts.size >= 3 && toolAtDown == RefineTool.MANUAL_LASSO) {
+                                            val normPts = drawnScreenPts.map {
+                                                screenToBaseNorm(it, baseRect, curZoom, curPan)
+                                            }
+                                            val maskPts = normPts.map {
+                                                (it.x * maskWidth) to (it.y * maskHeight)
+                                            }
+                                            val updated = SubjectMaskGeometry.applyPolygonLasso(
+                                                base = curMask,
+                                                width = maskWidth,
+                                                height = maskHeight,
+                                                polygonMaskPts = maskPts,
+                                                mode = curCombineMode
+                                            )
+                                            pushMask(updated)
                                         }
                                     }
                                 } finally {
@@ -567,7 +595,7 @@ fun RefineMaskDialog(
                         isProcessing -> "Snapping to object…"
                         activeTool == RefineTool.ADD_BRUSH -> "Paint to add · 2 fingers to zoom/pan"
                         activeTool == RefineTool.ERASE_BRUSH -> "Paint to erase · 2 fingers to zoom/pan"
-                        activeTool == RefineTool.MAGIC_CIRCLE -> "Circle an object to snap · 2 fingers to zoom"
+                        activeTool == RefineTool.MAGIC_CIRCLE -> "Tap or circle an object · 2 fingers to zoom"
                         else -> "Trace exact polygon · 2 fingers to zoom"
                     }
                     Row(

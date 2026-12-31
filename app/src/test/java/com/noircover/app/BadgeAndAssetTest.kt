@@ -58,4 +58,23 @@ class BadgeAndAssetTest {
         assertTrue("Missing EXPLICIT CONTENT path", xml.contains("""id="path84""""))
         assertEquals(4, Regex("""<path[\s>]""").findAll(xml).count())
     }
+
+    @Test
+    fun bundledOnnxModels_existAndOldTfliteRemoved() {
+        fun assetFile(name: String): File? = listOf(
+            File("src/main/assets/$name"),
+            File("app/src/main/assets/$name")
+        ).firstOrNull { it.isFile }
+
+        assertFalse("Obsolete magic_touch.tflite should be removed", assetFile("magic_touch.tflite") != null)
+
+        val rmbg = assetFile("rmbg_1_4_quantized.onnx")
+        assertTrue("Missing rmbg_1_4_quantized.onnx", rmbg != null && rmbg.length() > 40_000_000L)
+
+        val samEnc = assetFile("slimsam_encoder_quantized.onnx")
+        assertTrue("Missing slimsam_encoder_quantized.onnx", samEnc != null && samEnc.length() > 8_000_000L)
+
+        val samDec = assetFile("slimsam_decoder_quantized.onnx")
+        assertTrue("Missing slimsam_decoder_quantized.onnx", samDec != null && samDec.length() > 4_000_000L)
+    }
 }

@@ -336,6 +336,7 @@ fun MainScreen(
                             subjectOverlayBitmap = state.subjectOverlayBitmap,
                             subjectAnchorCanvasPoint = subjectAnchorCanvasPoint,
                             isCircleSelectMode = state.isCircleSelectMode,
+                            onTapSelect = viewModel::onTapSelectPoint,
                             onCircleDrawn = viewModel::onCircleSelectDrawn,
                             badgeRenderer = viewModel.badgeRenderer,
                             onInteractionStart = viewModel::onInteractionStart,
@@ -427,6 +428,9 @@ fun MainScreen(
             maskWidth = maskW,
             maskHeight = maskH,
             onAutoDetect = { viewModel.autoDetectMaskForRefine() },
+            onMagicTapSegment = { currentMask, pt, mode ->
+                viewModel.magicTapForRefine(currentMask, pt, mode)
+            },
             onMagicCircleSegment = { currentMask, pts, mode ->
                 viewModel.magicCircleForRefine(currentMask, pts, mode)
             },
