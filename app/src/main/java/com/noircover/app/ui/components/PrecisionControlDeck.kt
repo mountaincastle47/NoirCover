@@ -29,12 +29,16 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.RotateLeft
 import androidx.compose.material.icons.automirrored.rounded.RotateRight
 import androidx.compose.material.icons.rounded.ArrowDropDown
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FileDownload
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
+import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -86,6 +90,8 @@ import com.noircover.app.data.CUSTOM_SIZE_MIN
 import com.noircover.app.data.ExportConfig
 import com.noircover.app.data.ExportFormat
 import com.noircover.app.data.ResolutionPreset
+import com.noircover.app.data.SubjectCenterAnchor
+import com.noircover.app.imaging.SegmentationEngine
 import com.noircover.app.ui.EditorControlTab
 import com.noircover.app.ui.theme.StudioColors
 import kotlinx.coroutines.delay
@@ -105,6 +111,13 @@ fun PrecisionControlDeck(
     activeTab: EditorControlTab,
     exportConfig: ExportConfig,
     isExporting: Boolean,
+    subjectEnabled: Boolean,
+    subjectAnchor: SubjectCenterAnchor,
+    hasSubjectMask: Boolean,
+    subjectEngine: SegmentationEngine?,
+    subjectNotFound: Boolean,
+    isDetectingSubject: Boolean,
+    isCircleSelectMode: Boolean,
     onSelectTab: (EditorControlTab) -> Unit,
     onNudge: (NudgeDirection, Boolean) -> Unit,
     onHoldStart: () -> Unit,
@@ -121,6 +134,14 @@ fun PrecisionControlDeck(
     onStraightenEnd: () -> Unit,
     onResetStraighten: () -> Unit,
     onResetTransform: () -> Unit,
+    onToggleSubjectEnabled: () -> Unit,
+    onToggleSubjectAnchor: () -> Unit,
+    onAutoDetectSubject: () -> Unit,
+    onToggleCircleSelect: () -> Unit,
+    onOpenRefineMask: () -> Unit,
+    onFitSubject: () -> Unit,
+    onCenterSubject: () -> Unit,
+    onClearSubject: () -> Unit,
     onExportConfigChanged: (ExportConfig) -> Unit,
     onExport: () -> Unit,
     modifier: Modifier = Modifier,
@@ -206,6 +227,12 @@ fun PrecisionControlDeck(
                         selected = activeTab == EditorControlTab.TRANSFORM,
                         onClick = { onSelectTab(EditorControlTab.TRANSFORM) }
                     )
+                    TabPill(
+                        label = if (subjectEnabled && hasSubjectMask) "Subject · ON" else "Subject",
+                        selected = activeTab == EditorControlTab.SUBJECT,
+                        accentSelected = subjectEnabled,
+                        onClick = { onSelectTab(EditorControlTab.SUBJECT) }
+                    )
                 }
 
                 if (!transform.isIdentity) {
@@ -280,7 +307,14 @@ fun PrecisionControlDeck(
                                             .weight(1f)
                                             .height(38.dp),
                                         shape = RoundedCornerShape(8.dp),
-                                        border = BorderStroke(1.dp, StudioColors.Outline),
+                                        border = BorderStroke(
+                                            1.dp,
+                                            if (subjectEnabled && hasSubjectMask) {
+                                                StudioColors.SubjectCyan.copy(alpha = 0.65f)
+                                            } else {
+                                                StudioColors.Outline
+                                            }
+                                        ),
                                         contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                                         colors = ButtonDefaults.outlinedButtonColors(
                                             containerColor = StudioColors.SurfaceVariant,
@@ -290,10 +324,16 @@ fun PrecisionControlDeck(
                                         Icon(
                                             imageVector = Icons.Rounded.CenterFocusStrong,
                                             contentDescription = null,
+                                            tint = if (subjectEnabled && hasSubjectMask) StudioColors.SubjectCyan else StudioColors.TextPrimary,
                                             modifier = Modifier.size(15.dp)
                                         )
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Center", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                        Text(
+                                            text = if (subjectEnabled && hasSubjectMask) "Center·Obj" else "Center",
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
                                     }
 
                                     OutlinedButton(
@@ -497,6 +537,209 @@ fun PrecisionControlDeck(
                             }
                         }
                     }
+
+                    EditorControlTab.SUBJECT -> {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            // Row 1: Subject ON/OFF pill + Box/Mass anchor pill + status badge.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .height(32.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(
+                                                if (subjectEnabled) StudioColors.SubjectCyan else StudioColors.SurfaceVariant
+                                            )
+                                            .border(
+                                                1.dp,
+                                                if (subjectEnabled) StudioColors.SubjectCyan else StudioColors.Outline,
+                                                RoundedCornerShape(999.dp)
+                                            )
+                                            .clickable(onClick = onToggleSubjectEnabled)
+                                            .padding(horizontal = 12.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = if (subjectEnabled) "Subject: ON" else "Subject: OFF",
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (subjectEnabled) StudioColors.Background else StudioColors.TextSecondary,
+                                            maxLines = 1
+                                        )
+                                    }
+
+                                    // Anchor mode toggle pill: Box (bounding box center) vs Mass (centroid).
+                                    Row(
+                                        modifier = Modifier
+                                            .height(32.dp)
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(StudioColors.SurfaceVariant)
+                                            .border(1.dp, StudioColors.Outline, RoundedCornerShape(999.dp))
+                                            .clickable(onClick = onToggleSubjectAnchor)
+                                            .padding(2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        StepChip("Box", selected = subjectAnchor == SubjectCenterAnchor.BOUNDING_BOX)
+                                        StepChip("Mass", selected = subjectAnchor == SubjectCenterAnchor.CENTROID)
+                                    }
+                                }
+
+                                when {
+                                    isDetectingSubject -> {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = StudioColors.SubjectCyan,
+                                                strokeWidth = 1.8.dp,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Scanning",
+                                                color = StudioColors.SubjectCyan,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                        }
+                                    }
+                                    subjectNotFound -> {
+                                        Text(
+                                            text = "No object",
+                                            color = StudioColors.UpscaleAmber,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.Medium
+                                        )
+                                    }
+                                    subjectEngine != null && hasSubjectMask -> {
+                                        Text(
+                                            text = subjectEngine.label,
+                                            color = StudioColors.SubjectCyan,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace
+                                        )
+                                    }
+                                    else -> {
+                                        Text(
+                                            text = "Whole image",
+                                            color = StudioColors.TextSecondary,
+                                            fontSize = 10.5.sp
+                                        )
+                                    }
+                                }
+                            }
+
+                            // Row 2: Auto, Circle, Refine, Fit.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                SubjectActionButton(
+                                    icon = Icons.Rounded.AutoAwesome,
+                                    label = "Auto",
+                                    enabled = subjectEnabled && !isDetectingSubject,
+                                    active = false,
+                                    onClick = onAutoDetectSubject,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SubjectActionButton(
+                                    icon = Icons.Rounded.RadioButtonUnchecked,
+                                    label = "Circle",
+                                    enabled = subjectEnabled && !isDetectingSubject,
+                                    active = isCircleSelectMode,
+                                    onClick = onToggleCircleSelect,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SubjectActionButton(
+                                    icon = Icons.Rounded.Brush,
+                                    label = "Refine",
+                                    enabled = !isDetectingSubject,
+                                    active = false,
+                                    onClick = onOpenRefineMask,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SubjectActionButton(
+                                    icon = Icons.Rounded.CropFree,
+                                    label = "Fit",
+                                    enabled = subjectEnabled && hasSubjectMask && !isDetectingSubject,
+                                    active = false,
+                                    onClick = onFitSubject,
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+
+                            // Row 3: Center (subject size-preserving), Clear, and primary Export button.
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onCenterSubject,
+                                    enabled = subjectEnabled && !isDetectingSubject,
+                                    modifier = Modifier
+                                        .weight(0.28f)
+                                        .height(44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (subjectEnabled && hasSubjectMask) StudioColors.SubjectCyan.copy(alpha = 0.7f)
+                                        else StudioColors.Outline
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 4.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = StudioColors.SurfaceVariant,
+                                        contentColor = StudioColors.TextPrimary,
+                                        disabledContainerColor = StudioColors.Surface,
+                                        disabledContentColor = StudioColors.TextSecondary.copy(alpha = 0.5f)
+                                    )
+                                ) {
+                                    Icon(Icons.Rounded.CenterFocusStrong, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(3.dp))
+                                    Text("Center", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                                }
+
+                                OutlinedButton(
+                                    onClick = onClearSubject,
+                                    enabled = hasSubjectMask && !isDetectingSubject,
+                                    modifier = Modifier
+                                        .weight(0.16f)
+                                        .height(44.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, StudioColors.Outline),
+                                    contentPadding = PaddingValues(horizontal = 2.dp),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        containerColor = StudioColors.SurfaceVariant,
+                                        contentColor = StudioColors.TextPrimary,
+                                        disabledContainerColor = StudioColors.Surface,
+                                        disabledContentColor = StudioColors.TextSecondary.copy(alpha = 0.45f)
+                                    )
+                                ) {
+                                    Icon(Icons.Rounded.DeleteOutline, contentDescription = "Clear subject", modifier = Modifier.size(17.dp))
+                                }
+
+                                ExportActionButton(
+                                    targetSide = targetSide,
+                                    formatLabel = exportConfig.format.label,
+                                    isExporting = isExporting,
+                                    onExport = onExport,
+                                    customLabel = exportButtonLabel,
+                                    modifier = Modifier.weight(0.56f)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -523,23 +766,71 @@ fun PrecisionControlDeck(
 private fun TabPill(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    accentSelected: Boolean = false
 ) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
-            .background(if (selected) StudioColors.TextPrimary else Color.Transparent)
+            .background(
+                when {
+                    selected && accentSelected -> StudioColors.SubjectCyan
+                    selected -> StudioColors.TextPrimary
+                    else -> Color.Transparent
+                }
+            )
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 3.dp),
+            .padding(horizontal = 9.dp, vertical = 3.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 10.5.sp,
             fontWeight = FontWeight.Bold,
             color = if (selected) StudioColors.Background else StudioColors.TextSecondary,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun SubjectActionButton(
+    icon: ImageVector,
+    label: String,
+    enabled: Boolean,
+    active: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    OutlinedButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.height(42.dp),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(
+            1.dp,
+            if (active) StudioColors.SubjectCyan else StudioColors.Outline
+        ),
+        contentPadding = PaddingValues(horizontal = 2.dp, vertical = 0.dp),
+        colors = ButtonDefaults.outlinedButtonColors(
+            containerColor = if (active) StudioColors.SubjectCyan else StudioColors.SurfaceVariant,
+            contentColor = if (active) StudioColors.Background else StudioColors.TextPrimary,
+            disabledContainerColor = StudioColors.Surface,
+            disabledContentColor = StudioColors.TextSecondary.copy(alpha = 0.45f)
+        )
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            modifier = Modifier.size(15.dp)
+        )
+        Spacer(Modifier.width(3.dp))
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
     }
 }

@@ -2,6 +2,7 @@ package com.noircover.app.ui
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,15 +13,24 @@ import com.noircover.app.core.CropGeometry
 import com.noircover.app.core.ExifOrientationMapper
 import com.noircover.app.core.ImageTransform
 import com.noircover.app.core.IntCropSquare
+import com.noircover.app.core.MaskCombineMode
+import com.noircover.app.core.NormPoint
 import com.noircover.app.core.NudgeDirection
+import com.noircover.app.core.SubjectMask
+import com.noircover.app.core.SubjectMaskGeometry
+import com.noircover.app.core.SubjectMetrics
 import com.noircover.app.data.ExportConfig
 import com.noircover.app.data.ExportPreferencesRepository
 import com.noircover.app.data.ExportResult
 import com.noircover.app.data.PickerPreferences
+import com.noircover.app.data.SubjectCenterAnchor
+import com.noircover.app.data.SubjectPreferences
 import com.noircover.app.imaging.ExportPipeline
 import com.noircover.app.imaging.ImageLoader
 import com.noircover.app.imaging.LoadedSourceImage
 import com.noircover.app.imaging.ParentalAdvisoryRenderer
+import com.noircover.app.imaging.SegmentationEngine
+import com.noircover.app.imaging.SubjectSegmenter
 import com.noircover.app.imaging.toMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -38,7 +48,8 @@ import java.time.format.DateTimeFormatter
 
 enum class EditorControlTab {
     CROP,
-    TRANSFORM
+    TRANSFORM,
+    SUBJECT
 }
 
 data class BatchExportProgress(
@@ -73,6 +84,17 @@ data class EditorUiState(
     val activeExportConfig: ExportConfig = ExportConfig(),
     val defaultExportConfig: ExportConfig = ExportConfig(),
     val pickerPreferences: PickerPreferences = PickerPreferences(),
+    val subjectPreferences: SubjectPreferences = SubjectPreferences(),
+    val subjectEnabled: Boolean = true,
+    val subjectAnchor: SubjectCenterAnchor = SubjectCenterAnchor.BOUNDING_BOX,
+    val subjectMask: SubjectMask? = null,
+    val subjectOverlayBitmap: Bitmap? = null,
+    val subjectMetrics: SubjectMetrics? = null,
+    val subjectEngine: SegmentationEngine? = null,
+    val subjectNotFound: Boolean = false,
+    val isDetectingSubject: Boolean = false,
+    val isCircleSelectMode: Boolean = false,
+    val isRefineMaskOpen: Boolean = false,
     val batchQueue: BatchQueueState = BatchQueueState(),
     val batchExportProgress: BatchExportProgress? = null,
     val batchSummary: BatchSummaryState? = null,
@@ -116,6 +138,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private val appContext = application.applicationContext
     private val preferencesRepo = ExportPreferencesRepository(appContext)
     val badgeRenderer = ParentalAdvisoryRenderer(appContext)
+    private val subjectSegmenter = SubjectSegmenter(appContext)
 
     private val _uiState = MutableStateFlow(EditorUiState())
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
@@ -124,10 +147,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     private var previewJob: Job? = null
     private var transformJob: Job? = null
     private var loadJob: Job? = null
+    private var subjectJob: Job? = null
     private var batchExportJob: Job? = null
     @Volatile
     private var cancelBatchRequested: Boolean = false
     private var isInteracting: Boolean = false
+    private var currentHasManualCrop: Boolean = false
     private var straightenAnchorCrop: IntCropSquare? = null
     private var straightenAnchorAngle: Float = 0f
 
@@ -148,6 +173,27 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(pickerPreferences = pickerPrefs) }
             }
         }
+        viewModelScope.launch {
+            preferencesRepo.subjectPreferences.collect { subjectPrefs ->
+                _uiState.update { state ->
+                    if (state.loadedImage == null) {
+                        state.copy(
+                            subjectPreferences = subjectPrefs,
+                            subjectEnabled = subjectPrefs.enabledByDefault,
+                            subjectAnchor = subjectPrefs.defaultAnchor
+                        )
+                    } else {
+                        state.copy(subjectPreferences = subjectPrefs)
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onCleared() {
+        subjectJob?.cancel()
+        subjectSegmenter.close()
+        super.onCleared()
     }
 
     fun loadImage(uri: Uri) {
@@ -182,7 +228,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         loadJob?.cancel()
         transformJob?.cancel()
         previewJob?.cancel()
+        subjectJob?.cancel()
         cancelBatchRequested = false
+        currentHasManualCrop = false
         straightenAnchorCrop = null
         batchExportedResults.clear()
 
@@ -193,11 +241,23 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         loadJob = viewModelScope.launch {
             val defaults = preferencesRepo.defaultExportConfig.first()
+            val subjectDefaults = preferencesRepo.subjectPreferences.first()
             _uiState.update {
                 it.copy(
                     batchQueue = sessionQueue,
                     defaultExportConfig = defaults,
                     activeExportConfig = defaults,
+                    subjectPreferences = subjectDefaults,
+                    subjectEnabled = subjectDefaults.enabledByDefault,
+                    subjectAnchor = subjectDefaults.defaultAnchor,
+                    subjectMask = null,
+                    subjectOverlayBitmap = null,
+                    subjectMetrics = null,
+                    subjectEngine = null,
+                    subjectNotFound = false,
+                    isDetectingSubject = false,
+                    isCircleSelectMode = false,
+                    isRefineMaskOpen = false,
                     batchExportProgress = null,
                     batchSummary = null,
                     exportResult = null,
@@ -229,6 +289,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         loadJob?.cancel()
         transformJob?.cancel()
         previewJob?.cancel()
+        subjectJob?.cancel()
         straightenAnchorCrop = null
 
         loadJob = viewModelScope.launch {
@@ -336,6 +397,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 CropGeometry.initialCrop(baseW, baseH)
             }
+            val restoredMask = item.subjectMask
+            val restoredOverlay = restoredMask?.let { buildSubjectOverlayBitmap(it) }
+            val restoredMetrics = restoredMask?.let {
+                SubjectMaskGeometry.computeMetricsInRotatedCanvas(it, baseW, baseH, restoredTransform)
+            }
+            currentHasManualCrop = item.hasManualCrop
 
             val (orientedBmp, orientedLuma) = withContext(Dispatchers.Default) {
                 val orient = restoredTransform.baseFlipOrientation
@@ -361,7 +428,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 state = _uiState.value.batchQueue,
                 index = targetIndex,
                 crop = restoredCrop,
-                transform = restoredTransform
+                transform = restoredTransform,
+                subjectMask = restoredMask,
+                hasManualCrop = item.hasManualCrop
             )
 
             _uiState.update {
@@ -375,6 +444,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     activeControlTab = EditorControlTab.CROP,
                     isStraightening = false,
                     gradedPreviewBitmap = null,
+                    subjectMask = restoredMask,
+                    subjectOverlayBitmap = restoredOverlay,
+                    subjectMetrics = restoredMetrics,
+                    subjectEngine = if (restoredMask != null) SegmentationEngine.MANUAL else null,
+                    subjectNotFound = false,
+                    isDetectingSubject = false,
+                    isCircleSelectMode = false,
+                    isRefineMaskOpen = false,
                     batchQueue = queueWithDraft,
                     errorMessage = null
                 )
@@ -388,6 +465,10 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 crop = restoredCrop,
                 delayMs = 0L
             )
+
+            if (_uiState.value.subjectEnabled && restoredMask == null) {
+                detectMainSubject(autoCenter = !item.hasManualCrop)
+            }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
             val msg = t.message?.takeIf { m -> m.isNotBlank() }
@@ -408,7 +489,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectControlTab(tab: EditorControlTab) {
-        _uiState.update { it.copy(activeControlTab = tab) }
+        _uiState.update { state ->
+            state.copy(
+                activeControlTab = tab,
+                isCircleSelectMode = if (tab == EditorControlTab.SUBJECT) state.isCircleSelectMode else false
+            )
+        }
     }
 
     fun onInteractionStart() {
@@ -425,6 +511,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             loaded.sourceHeight,
             state.transform.normalizedRotation
         )
+        currentHasManualCrop = true
         _uiState.update { it.copy(crop = clamped) }
     }
 
@@ -453,6 +540,7 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             straightenDegrees = state.transform.normalizedRotation
         )
         if (next == crop) return
+        currentHasManualCrop = true
         _uiState.update { it.copy(crop = next) }
         if (!fromHoldRepeat && !isInteracting) {
             recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, next, delayMs = 50L)
@@ -471,14 +559,328 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val orientedBmp = state.orientedPreviewBitmap ?: return
         val orientedLuma = state.orientedPreviewLuma ?: return
         val crop = state.crop ?: return
-        val centered = CropGeometry.centerPreservingSizeRotated(
+        val metrics = state.subjectMetrics
+        val centered = if (state.subjectEnabled && metrics != null) {
+            SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                crop = crop,
+                metrics = metrics,
+                anchor = state.subjectAnchor,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                rotationDegrees = state.transform.normalizedRotation
+            )
+        } else {
+            CropGeometry.centerPreservingSizeRotated(
+                crop = crop,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                straightenDegrees = state.transform.normalizedRotation
+            )
+        }
+        _uiState.update { it.copy(crop = centered) }
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, centered, delayMs = 0L)
+    }
+
+    fun centerOnSubject() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        val metrics = state.subjectMetrics ?: run {
+            detectMainSubject(autoCenter = true)
+            return
+        }
+        val centered = SubjectMaskGeometry.centerOnSubjectPreservingSize(
             crop = crop,
+            metrics = metrics,
+            anchor = state.subjectAnchor,
             baseW = loaded.sourceWidth,
             baseH = loaded.sourceHeight,
-            straightenDegrees = state.transform.normalizedRotation
+            rotationDegrees = state.transform.normalizedRotation
         )
         _uiState.update { it.copy(crop = centered) }
         recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, centered, delayMs = 0L)
+    }
+
+    fun fitSubjectCrop() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val metrics = state.subjectMetrics ?: return
+        val fitted = SubjectMaskGeometry.fitSubjectCrop(
+            metrics = metrics,
+            anchor = state.subjectAnchor,
+            baseW = loaded.sourceWidth,
+            baseH = loaded.sourceHeight,
+            rotationDegrees = state.transform.normalizedRotation
+        )
+        currentHasManualCrop = true
+        _uiState.update { it.copy(crop = fitted) }
+        recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, fitted, delayMs = 0L)
+    }
+
+    fun toggleSubjectEnabled() {
+        val next = !_uiState.value.subjectEnabled
+        viewModelScope.launch { preferencesRepo.saveSubjectEnabled(next) }
+        _uiState.update {
+            it.copy(
+                subjectEnabled = next,
+                isCircleSelectMode = if (next) it.isCircleSelectMode else false
+            )
+        }
+        if (next && _uiState.value.loadedImage != null && _uiState.value.subjectMask == null) {
+            detectMainSubject(autoCenter = true)
+        }
+    }
+
+    fun toggleSubjectAnchor() {
+        val state = _uiState.value
+        val nextAnchor = if (state.subjectAnchor == SubjectCenterAnchor.BOUNDING_BOX) {
+            SubjectCenterAnchor.CENTROID
+        } else {
+            SubjectCenterAnchor.BOUNDING_BOX
+        }
+        _uiState.update { it.copy(subjectAnchor = nextAnchor) }
+        val loaded = state.loadedImage ?: return
+        val orientedBmp = state.orientedPreviewBitmap ?: return
+        val orientedLuma = state.orientedPreviewLuma ?: return
+        val crop = state.crop ?: return
+        val metrics = state.subjectMetrics ?: return
+        if (state.subjectEnabled) {
+            val centered = SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                crop = crop,
+                metrics = metrics,
+                anchor = nextAnchor,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                rotationDegrees = state.transform.normalizedRotation
+            )
+            _uiState.update { it.copy(crop = centered) }
+            recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, centered, delayMs = 0L)
+        }
+    }
+
+    fun detectMainSubject(autoCenter: Boolean = true) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        subjectJob?.cancel()
+        _uiState.update {
+            it.copy(
+                isDetectingSubject = true,
+                subjectNotFound = false
+            )
+        }
+        subjectJob = viewModelScope.launch {
+            val result = subjectSegmenter.detectMainSubject(loaded.previewBitmap, loaded.uri)
+            val current = _uiState.value
+            if (current.loadedImage?.uri != loaded.uri) return@launch
+
+            if (result == null) {
+                _uiState.update {
+                    it.copy(
+                        isDetectingSubject = false,
+                        subjectNotFound = true
+                    )
+                }
+                return@launch
+            }
+
+            val overlay = withContext(Dispatchers.Default) { buildSubjectOverlayBitmap(result.mask) }
+            val metrics = SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                mask = result.mask,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                transform = current.transform
+            )
+
+            val shouldCenter = autoCenter && current.subjectEnabled && metrics != null
+            val nextCrop = if (shouldCenter && current.crop != null) {
+                SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                    crop = current.crop,
+                    metrics = metrics!!,
+                    anchor = current.subjectAnchor,
+                    baseW = loaded.sourceWidth,
+                    baseH = loaded.sourceHeight,
+                    rotationDegrees = current.transform.normalizedRotation
+                )
+            } else {
+                current.crop
+            }
+
+            _uiState.update {
+                it.copy(
+                    subjectMask = result.mask,
+                    subjectOverlayBitmap = overlay,
+                    subjectMetrics = metrics,
+                    subjectEngine = result.engine,
+                    subjectNotFound = metrics == null,
+                    isDetectingSubject = false,
+                    crop = nextCrop
+                )
+            }
+
+            if (shouldCenter && nextCrop != null && nextCrop != current.crop) {
+                val orientedBmp = current.orientedPreviewBitmap ?: loaded.previewBitmap
+                val orientedLuma = current.orientedPreviewLuma ?: loaded.previewLuma
+                recomputeGradedPreview(loaded, orientedBmp, orientedLuma, current.transform, nextCrop, delayMs = 0L)
+            }
+        }
+    }
+
+    fun toggleCircleSelectMode() {
+        _uiState.update { state ->
+            if (!state.subjectEnabled) return@update state
+            state.copy(isCircleSelectMode = !state.isCircleSelectMode)
+        }
+    }
+
+    fun onCircleSelectDrawn(polygonBaseNorm: List<NormPoint>) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        if (polygonBaseNorm.size < 3) return
+        subjectJob?.cancel()
+        _uiState.update { it.copy(isDetectingSubject = true, subjectNotFound = false) }
+        subjectJob = viewModelScope.launch {
+            val result = subjectSegmenter.segmentFromCircle(
+                sourceBitmap = loaded.previewBitmap,
+                polygonBaseNorm = polygonBaseNorm,
+                cacheKey = loaded.uri
+            )
+            val current = _uiState.value
+            if (current.loadedImage?.uri != loaded.uri) return@launch
+            if (result == null || result.mask.isEmpty()) {
+                _uiState.update { it.copy(isDetectingSubject = false, subjectNotFound = true) }
+                return@launch
+            }
+            val overlay = withContext(Dispatchers.Default) { buildSubjectOverlayBitmap(result.mask) }
+            val metrics = SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                mask = result.mask,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                transform = current.transform
+            )
+            val nextCrop = if (current.subjectEnabled && metrics != null && current.crop != null) {
+                SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                    crop = current.crop,
+                    metrics = metrics,
+                    anchor = current.subjectAnchor,
+                    baseW = loaded.sourceWidth,
+                    baseH = loaded.sourceHeight,
+                    rotationDegrees = current.transform.normalizedRotation
+                )
+            } else {
+                current.crop
+            }
+            _uiState.update {
+                it.copy(
+                    subjectMask = result.mask,
+                    subjectOverlayBitmap = overlay,
+                    subjectMetrics = metrics,
+                    subjectEngine = result.engine,
+                    subjectNotFound = metrics == null,
+                    isDetectingSubject = false,
+                    crop = nextCrop
+                )
+            }
+            if (nextCrop != null && nextCrop != current.crop) {
+                val orientedBmp = current.orientedPreviewBitmap ?: loaded.previewBitmap
+                val orientedLuma = current.orientedPreviewLuma ?: loaded.previewLuma
+                recomputeGradedPreview(loaded, orientedBmp, orientedLuma, current.transform, nextCrop, delayMs = 0L)
+            }
+        }
+    }
+
+    fun clearSubjectMask() {
+        subjectJob?.cancel()
+        _uiState.update {
+            it.copy(
+                subjectMask = null,
+                subjectOverlayBitmap = null,
+                subjectMetrics = null,
+                subjectEngine = null,
+                subjectNotFound = false,
+                isDetectingSubject = false,
+                isCircleSelectMode = false
+            )
+        }
+    }
+
+    fun openRefineMask() {
+        _uiState.update {
+            it.copy(
+                isCircleSelectMode = false,
+                isRefineMaskOpen = true
+            )
+        }
+    }
+
+    fun closeRefineMask() {
+        _uiState.update { it.copy(isRefineMaskOpen = false) }
+    }
+
+    suspend fun autoDetectMaskForRefine(): SubjectMask? {
+        val loaded = _uiState.value.loadedImage ?: return null
+        return subjectSegmenter.detectMainSubject(loaded.previewBitmap, loaded.uri)?.mask
+    }
+
+    suspend fun magicCircleForRefine(
+        existingMask: SubjectMask?,
+        polygonBaseNorm: List<NormPoint>,
+        mode: MaskCombineMode
+    ): SubjectMask? {
+        val loaded = _uiState.value.loadedImage ?: return null
+        val res = subjectSegmenter.segmentFromCircle(
+            sourceBitmap = loaded.previewBitmap,
+            polygonBaseNorm = polygonBaseNorm,
+            cacheKey = loaded.uri
+        ) ?: return null
+        return SubjectMaskGeometry.combineMasks(existingMask, res.mask, mode)
+    }
+
+    fun applyRefinedMask(newMask: SubjectMask?, autoCenter: Boolean) {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        val cleanMask = newMask?.takeUnless { it.isEmpty() }
+        val overlay = cleanMask?.let { buildSubjectOverlayBitmap(it) }
+        val metrics = cleanMask?.let {
+            SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                mask = it,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                transform = state.transform
+            )
+        }
+        val nextCrop = if (autoCenter && metrics != null && state.crop != null) {
+            SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                crop = state.crop,
+                metrics = metrics,
+                anchor = state.subjectAnchor,
+                baseW = loaded.sourceWidth,
+                baseH = loaded.sourceHeight,
+                rotationDegrees = state.transform.normalizedRotation
+            )
+        } else {
+            state.crop
+        }
+        _uiState.update {
+            it.copy(
+                isRefineMaskOpen = false,
+                subjectEnabled = if (cleanMask != null) true else it.subjectEnabled,
+                subjectMask = cleanMask,
+                subjectOverlayBitmap = overlay,
+                subjectMetrics = metrics,
+                subjectEngine = if (cleanMask != null) SegmentationEngine.MANUAL else null,
+                subjectNotFound = false,
+                crop = nextCrop
+            )
+        }
+        if (nextCrop != null && nextCrop != state.crop) {
+            val orientedBmp = state.orientedPreviewBitmap ?: loaded.previewBitmap
+            val orientedLuma = state.orientedPreviewLuma ?: loaded.previewLuma
+            recomputeGradedPreview(loaded, orientedBmp, orientedLuma, state.transform, nextCrop, delayMs = 0L)
+        }
     }
 
     fun fitMaxCrop() {
@@ -542,12 +944,16 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             baseH = loaded.sourceHeight,
             straightenDegrees = nextTransform.normalizedRotation
         )
+        val nextMetrics = state.subjectMask?.let {
+            SubjectMaskGeometry.computeMetricsInRotatedCanvas(it, loaded.sourceWidth, loaded.sourceHeight, nextTransform)
+        }
 
         _uiState.update { current ->
             if (current.loadedImage?.uri != loaded.uri) return@update current
             current.copy(
                 transform = nextTransform,
-                crop = clampedCrop
+                crop = clampedCrop,
+                subjectMetrics = nextMetrics
             )
         }
 
@@ -612,12 +1018,18 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
             _uiState.update { current ->
                 if (current.loadedImage?.uri != loaded.uri) return@update current
+                val nextMetrics = current.subjectMask?.let {
+                    SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                        it, loaded.sourceWidth, loaded.sourceHeight, nextTransform
+                    )
+                }
                 current.copy(
                     transform = nextTransform,
                     crop = clampedCrop,
                     orientedPreviewBitmap = orientedBmp,
                     orientedPreviewLuma = orientedLuma,
-                    gradedPreviewBitmap = null
+                    gradedPreviewBitmap = null,
+                    subjectMetrics = nextMetrics
                 )
             }
 
@@ -656,7 +1068,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             baseW = loaded.sourceWidth,
             baseH = loaded.sourceHeight
         )
-        _uiState.update { it.copy(transform = nextTransform, crop = nextCrop) }
+        val nextMetrics = state.subjectMask?.let {
+            SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                it, loaded.sourceWidth, loaded.sourceHeight, nextTransform
+            )
+        }
+        _uiState.update { it.copy(transform = nextTransform, crop = nextCrop, subjectMetrics = nextMetrics) }
     }
 
     fun onStraightenEnd() {
@@ -688,7 +1105,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             baseW = loaded.sourceWidth,
             baseH = loaded.sourceHeight
         )
-        _uiState.update { it.copy(transform = nextTransform, crop = nextCrop) }
+        val nextMetrics = state.subjectMask?.let {
+            SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                it, loaded.sourceWidth, loaded.sourceHeight, nextTransform
+            )
+        }
+        _uiState.update { it.copy(transform = nextTransform, crop = nextCrop, subjectMetrics = nextMetrics) }
         recomputeGradedPreview(loaded, orientedBmp, orientedLuma, nextTransform, nextCrop, delayMs = 0L)
     }
 
@@ -701,13 +1123,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
         val identity = ImageTransform()
         val initialCrop = CropGeometry.initialCrop(loaded.sourceWidth, loaded.sourceHeight)
+        val nextMetrics = state.subjectMask?.let {
+            SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                it, loaded.sourceWidth, loaded.sourceHeight, identity
+            )
+        }
         _uiState.update {
             it.copy(
                 transform = identity,
                 crop = initialCrop,
                 orientedPreviewBitmap = loaded.previewBitmap,
                 orientedPreviewLuma = loaded.previewLuma,
-                isStraightening = false
+                isStraightening = false,
+                subjectMetrics = nextMetrics
             )
         }
         recomputeGradedPreview(
@@ -728,14 +1156,21 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(activeExportConfig = config) }
     }
 
-    fun saveSettings(exportConfig: ExportConfig, pickerPreferences: PickerPreferences) {
+    fun saveSettings(
+        exportConfig: ExportConfig,
+        pickerPreferences: PickerPreferences,
+        subjectPreferences: SubjectPreferences = _uiState.value.subjectPreferences
+    ) {
         viewModelScope.launch {
-            preferencesRepo.saveSettings(exportConfig, pickerPreferences)
+            preferencesRepo.saveSettings(exportConfig, pickerPreferences, subjectPreferences)
             _uiState.update {
                 it.copy(
                     defaultExportConfig = exportConfig,
                     activeExportConfig = exportConfig,
-                    pickerPreferences = pickerPreferences
+                    pickerPreferences = pickerPreferences,
+                    subjectPreferences = subjectPreferences,
+                    subjectEnabled = subjectPreferences.enabledByDefault,
+                    subjectAnchor = subjectPreferences.defaultAnchor
                 )
             }
         }
@@ -919,7 +1354,51 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                             ImageLoader.loadMetadataOnly(appContext, Uri.parse(draft.uriString))
                         }
                         val itemTransform = draft.transform
-                        val itemCrop = draft.crop ?: CropGeometry.initialCrop(metadata.sourceWidth, metadata.sourceHeight)
+                        val itemCrop = if (draft.crop != null) {
+                            draft.crop
+                        } else {
+                            val baseCrop = CropGeometry.initialCrop(metadata.sourceWidth, metadata.sourceHeight)
+                            if (state.subjectEnabled) {
+                                val proxy = runCatching {
+                                    ImageLoader.loadProxyBitmapForDetection(
+                                        context = appContext,
+                                        uri = Uri.parse(draft.uriString),
+                                        meta = metadata
+                                    )
+                                }.getOrNull()
+                                if (proxy != null) {
+                                    try {
+                                        val detected = subjectSegmenter.detectMainSubject(proxy)
+                                        val metrics = detected?.mask?.let {
+                                            SubjectMaskGeometry.computeMetricsInRotatedCanvas(
+                                                mask = it,
+                                                baseW = metadata.sourceWidth,
+                                                baseH = metadata.sourceHeight,
+                                                transform = itemTransform
+                                            )
+                                        }
+                                        if (metrics != null) {
+                                            SubjectMaskGeometry.centerOnSubjectPreservingSize(
+                                                crop = baseCrop,
+                                                metrics = metrics,
+                                                anchor = state.subjectAnchor,
+                                                baseW = metadata.sourceWidth,
+                                                baseH = metadata.sourceHeight,
+                                                rotationDegrees = itemTransform.normalizedRotation
+                                            )
+                                        } else {
+                                            baseCrop
+                                        }
+                                    } finally {
+                                        if (!proxy.isRecycled) proxy.recycle()
+                                    }
+                                } else {
+                                    baseCrop
+                                }
+                            } else {
+                                baseCrop
+                            }
+                        }
 
                         val result = ExportPipeline.export(
                             context = appContext,
@@ -1002,8 +1481,11 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         transformJob = null
         previewJob?.cancel()
         previewJob = null
+        subjectJob?.cancel()
+        subjectJob = null
         cancelBatchRequested = false
         isInteracting = false
+        currentHasManualCrop = false
         straightenAnchorCrop = null
         straightenAnchorAngle = 0f
         batchExportedResults.clear()
@@ -1020,6 +1502,14 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 isStraightening = false,
                 gradedPreviewBitmap = null,
                 isRecomputingPreview = false,
+                subjectMask = null,
+                subjectOverlayBitmap = null,
+                subjectMetrics = null,
+                subjectEngine = null,
+                subjectNotFound = false,
+                isDetectingSubject = false,
+                isCircleSelectMode = false,
+                isRefineMaskOpen = false,
                 activeExportConfig = current.defaultExportConfig,
                 batchQueue = BatchQueueState(),
                 batchExportProgress = null,
@@ -1051,7 +1541,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             state = ensured,
             index = ensured.currentIndex,
             crop = crop,
-            transform = state.transform
+            transform = state.transform,
+            subjectMask = state.subjectMask,
+            hasManualCrop = currentHasManualCrop
         )
     }
 
@@ -1061,8 +1553,22 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
             state = queue,
             index = queue.currentIndex,
             crop = crop,
-            transform = state.transform
+            transform = state.transform,
+            subjectMask = state.subjectMask,
+            hasManualCrop = currentHasManualCrop
         )
+    }
+
+    private fun buildSubjectOverlayBitmap(mask: SubjectMask): Bitmap {
+        val w = mask.width
+        val h = mask.height
+        val colors = IntArray(w * h)
+        val tint = AndroidColor.argb(255, 74, 222, 222) // StudioColors.SubjectCyan
+        val p = mask.pixels
+        for (i in p.indices) {
+            colors[i] = if (p[i].toInt() != 0) tint else 0
+        }
+        return Bitmap.createBitmap(colors, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private fun buildSummary(queue: BatchQueueState): BatchSummaryState {

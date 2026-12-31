@@ -50,6 +50,16 @@ data class PickerPreferences(
     val preferredGalleryLabel: String? = null
 )
 
+enum class SubjectCenterAnchor(val label: String, val shortLabel: String) {
+    BOUNDING_BOX("Bounding-Box Center", "Box"),
+    CENTROID("Pixel Center-of-Mass", "Mass")
+}
+
+data class SubjectPreferences(
+    val enabledByDefault: Boolean = true,
+    val defaultAnchor: SubjectCenterAnchor = SubjectCenterAnchor.BOUNDING_BOX
+)
+
 data class ExportResult(
     val uri: Uri,
     val displayName: String,

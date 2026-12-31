@@ -47,6 +47,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -58,6 +59,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.noircover.app.core.BackNavigationAction
 import com.noircover.app.core.BackNavigationGuard
 import com.noircover.app.core.BatchItemStatus
+import com.noircover.app.core.SubjectMaskGeometry
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import com.noircover.app.data.ExportResult
@@ -71,6 +73,7 @@ import com.noircover.app.ui.components.BatchSummaryDialog
 import com.noircover.app.ui.components.CropStudioCanvas
 import com.noircover.app.ui.components.ExportPreviewDialog
 import com.noircover.app.ui.components.PrecisionControlDeck
+import com.noircover.app.ui.components.RefineMaskDialog
 import com.noircover.app.ui.components.SettingsDialog
 import com.noircover.app.ui.theme.StudioColors
 
@@ -96,7 +99,8 @@ fun MainScreen(
 
     val isBusyExporting = state.isExporting || state.batchExportProgress != null
     val hasActiveEditor = state.loadedImage != null || state.batchQueue.isBatchSession
-    val interceptBack = isBusyExporting || hasActiveEditor || state.isLoadingImage || !isExitArmed
+    val interceptBack = !state.isRefineMaskOpen &&
+        (isBusyExporting || hasActiveEditor || state.isLoadingImage || !isExitArmed)
 
     LaunchedEffect(state.errorMessage) {
         val msg = state.errorMessage ?: return@LaunchedEffect
@@ -311,16 +315,28 @@ fun MainScreen(
                             .fillMaxWidth()
                             .background(StudioColors.Background)
                     ) {
+                        val subjectAnchorCanvasPoint = if (state.subjectEnabled && state.subjectMetrics != null) {
+                            val (ax, ay) = state.subjectMetrics!!.anchorPoint(state.subjectAnchor)
+                            Offset(ax.toFloat(), ay.toFloat())
+                        } else {
+                            null
+                        }
                         CropStudioCanvas(
                             sourceKey = loaded.uri,
                             orientedPreviewBitmap = orientedBmp,
                             baseWidth = state.baseWidth,
                             baseHeight = state.baseHeight,
+                            isFlippedHorizontal = state.transform.isFlippedHorizontal,
                             straightenDegrees = state.transform.normalizedRotation,
                             isStraightening = state.isStraightening,
                             crop = crop,
                             gradedPreviewBitmap = state.gradedPreviewBitmap,
                             showGrid = state.showGrid,
+                            showSubjectOverlay = state.activeControlTab == EditorControlTab.SUBJECT && state.subjectEnabled,
+                            subjectOverlayBitmap = state.subjectOverlayBitmap,
+                            subjectAnchorCanvasPoint = subjectAnchorCanvasPoint,
+                            isCircleSelectMode = state.isCircleSelectMode,
+                            onCircleDrawn = viewModel::onCircleSelectDrawn,
                             badgeRenderer = viewModel.badgeRenderer,
                             onInteractionStart = viewModel::onInteractionStart,
                             onCropChanged = viewModel::onCropChanged,
@@ -353,6 +369,13 @@ fun MainScreen(
                         activeTab = state.activeControlTab,
                         exportConfig = state.activeExportConfig,
                         isExporting = isBusyExporting,
+                        subjectEnabled = state.subjectEnabled,
+                        subjectAnchor = state.subjectAnchor,
+                        hasSubjectMask = state.subjectMask != null && !state.subjectMask!!.isEmpty(),
+                        subjectEngine = state.subjectEngine,
+                        subjectNotFound = state.subjectNotFound,
+                        isDetectingSubject = state.isDetectingSubject,
+                        isCircleSelectMode = state.isCircleSelectMode,
                         exportButtonLabel = batchExportLabel,
                         onSelectTab = viewModel::selectControlTab,
                         onNudge = viewModel::nudge,
@@ -370,6 +393,14 @@ fun MainScreen(
                         onStraightenEnd = viewModel::onStraightenEnd,
                         onResetStraighten = viewModel::resetStraighten,
                         onResetTransform = viewModel::resetTransform,
+                        onToggleSubjectEnabled = viewModel::toggleSubjectEnabled,
+                        onToggleSubjectAnchor = viewModel::toggleSubjectAnchor,
+                        onAutoDetectSubject = { viewModel.detectMainSubject(autoCenter = true) },
+                        onToggleCircleSelect = viewModel::toggleCircleSelectMode,
+                        onOpenRefineMask = viewModel::openRefineMask,
+                        onFitSubject = viewModel::fitSubjectCrop,
+                        onCenterSubject = viewModel::centerOnSubject,
+                        onClearSubject = viewModel::clearSubjectMask,
                         onExportConfigChanged = viewModel::updateActiveExportConfig,
                         onExport = onRequestExportCurrent
                     )
@@ -378,15 +409,44 @@ fun MainScreen(
         }
     }
 
+    if (state.isRefineMaskOpen && state.loadedImage != null) {
+        val loadedForRefine = state.loadedImage!!
+        val orientedForRefine = state.orientedPreviewBitmap ?: loadedForRefine.previewBitmap
+        val (maskW, maskH) = state.subjectMask?.let { it.width to it.height }
+            ?: SubjectMaskGeometry.maskDimensionsFor(
+                loadedForRefine.previewBitmap.width,
+                loadedForRefine.previewBitmap.height,
+                SubjectMaskGeometry.DEFAULT_MASK_MAX_EDGE
+            )
+        RefineMaskDialog(
+            orientedPreviewBitmap = orientedForRefine,
+            baseWidth = state.baseWidth,
+            baseHeight = state.baseHeight,
+            transform = state.transform,
+            initialMask = state.subjectMask,
+            maskWidth = maskW,
+            maskHeight = maskH,
+            onAutoDetect = { viewModel.autoDetectMaskForRefine() },
+            onMagicCircleSegment = { currentMask, pts, mode ->
+                viewModel.magicCircleForRefine(currentMask, pts, mode)
+            },
+            onDismiss = viewModel::closeRefineMask,
+            onApply = { updatedMask, autoCenter ->
+                viewModel.applyRefinedMask(updatedMask, autoCenter)
+            }
+        )
+    }
+
     if (showSettings) {
         SettingsDialog(
             currentDefaults = state.defaultExportConfig,
             currentPickerPreferences = state.pickerPreferences,
+            currentSubjectPreferences = state.subjectPreferences,
             installedGalleries = installedGalleries,
             onDismiss = { showSettings = false },
-            onSave = { exportConfig, pickerPrefs ->
+            onSave = { exportConfig, pickerPrefs, subjectPrefs ->
                 showSettings = false
-                viewModel.saveSettings(exportConfig, pickerPrefs)
+                viewModel.saveSettings(exportConfig, pickerPrefs, subjectPrefs)
             }
         )
     }

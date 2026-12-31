@@ -19,6 +19,7 @@ object StudioColors {
     val TextPrimary = Color(0xFFF4F4F6)
     val TextSecondary = Color(0xFF9C9CA8)
     val UpscaleAmber = Color(0xFFE8B84B)
+    val SubjectCyan = Color(0xFF4ADEDE)
     val ErrorRed = Color(0xFFE56B6F)
     val CropScrim = Color(0xB809090B)
     val GridLine = Color(0x66FFFFFF)

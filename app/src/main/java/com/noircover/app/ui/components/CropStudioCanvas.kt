@@ -2,24 +2,32 @@ package com.noircover.app.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -29,13 +37,18 @@ import androidx.compose.ui.input.pointer.PointerInputChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.noircover.app.core.BadgeLayout
 import com.noircover.app.core.CornerHandle
 import com.noircover.app.core.CropGeometry
+import com.noircover.app.core.ImageTransform
 import com.noircover.app.core.IntCropSquare
+import com.noircover.app.core.NormPoint
+import com.noircover.app.core.SubjectMaskGeometry
 import com.noircover.app.imaging.ParentalAdvisoryRenderer
 import com.noircover.app.ui.theme.StudioColors
 import kotlin.math.hypot
@@ -58,11 +71,17 @@ fun CropStudioCanvas(
     orientedPreviewBitmap: Bitmap,
     baseWidth: Int,
     baseHeight: Int,
+    isFlippedHorizontal: Boolean,
     straightenDegrees: Float,
     isStraightening: Boolean,
     crop: IntCropSquare,
     gradedPreviewBitmap: Bitmap?,
     showGrid: Boolean,
+    showSubjectOverlay: Boolean,
+    subjectOverlayBitmap: Bitmap?,
+    subjectAnchorCanvasPoint: Offset?,
+    isCircleSelectMode: Boolean,
+    onCircleDrawn: (List<NormPoint>) -> Unit,
     badgeRenderer: ParentalAdvisoryRenderer,
     onInteractionStart: () -> Unit,
     onCropChanged: (IntCropSquare) -> Unit,
@@ -77,16 +96,22 @@ fun CropStudioCanvas(
     val gridStrokePx = with(density) { 0.85.dp.toPx() }
     val fineGridStrokePx = with(density) { 0.65.dp.toPx() }
     val crosshairArmPx = with(density) { 10.dp.toPx() }
+    val minCircleSpanPx = with(density) { 12.dp.toPx() }
 
     val orientedImage = remember(orientedPreviewBitmap) { orientedPreviewBitmap.asImageBitmap() }
     val gradedImage = remember(gradedPreviewBitmap) { gradedPreviewBitmap?.asImageBitmap() }
+    val subjectOverlayImage = remember(subjectOverlayBitmap) { subjectOverlayBitmap?.asImageBitmap() }
 
     var canvasSize by remember { mutableStateOf(IntSize.Zero) }
+    var liveCirclePts by remember { mutableStateOf<List<Offset>>(emptyList()) }
 
     val currentCrop by rememberUpdatedState(crop)
     val currentBaseW by rememberUpdatedState(baseWidth)
     val currentBaseH by rememberUpdatedState(baseHeight)
+    val currentFlip by rememberUpdatedState(isFlippedHorizontal)
     val currentAngle by rememberUpdatedState(straightenDegrees)
+    val currentCircleMode by rememberUpdatedState(isCircleSelectMode)
+    val currentOnCircleDrawn by rememberUpdatedState(onCircleDrawn)
     val currentOnStart by rememberUpdatedState(onInteractionStart)
     val currentOnChange by rememberUpdatedState(onCropChanged)
     val currentOnEnd by rememberUpdatedState(onInteractionEnd)
@@ -159,6 +184,50 @@ fun CropStudioCanvas(
                         val (rotW, rotH) = CropGeometry.rotatedCanvasSize(bw, bh, angle)
                         val rotRect = computeImageRect(canvasSize, rotW, rotH)
                         if (rotRect.width <= 0f || rotRect.height <= 0f) return@awaitEachGesture
+
+                        // Circle-to-Select mode intercepts 1-finger drag to draw a rough selection loop.
+                        if (currentCircleMode) {
+                            val pts = ArrayList<Offset>(64)
+                            pts.add(down.position)
+                            liveCirclePts = listOf(down.position)
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val pressed = event.changes.filter { it.pressed }
+                                    if (pressed.isEmpty()) break
+                                    pts.add(pressed[0].position)
+                                    liveCirclePts = pts.toList()
+                                    pressed[0].consume()
+                                }
+                                if (pts.size >= 3) {
+                                    var minX = Float.POSITIVE_INFINITY
+                                    var minY = Float.POSITIVE_INFINITY
+                                    var maxX = Float.NEGATIVE_INFINITY
+                                    var maxY = Float.NEGATIVE_INFINITY
+                                    for (p in pts) {
+                                        if (p.x < minX) minX = p.x
+                                        if (p.y < minY) minY = p.y
+                                        if (p.x > maxX) maxX = p.x
+                                        if (p.y > maxY) maxY = p.y
+                                    }
+                                    if (hypot(maxX - minX, maxY - minY) >= minCircleSpanPx) {
+                                        val transform = ImageTransform(
+                                            isFlippedHorizontal = currentFlip,
+                                            rotationDegrees = angle
+                                        )
+                                        val normPts = pts.map { p ->
+                                            val rx = (p.x - rotRect.left) * (rotW.toDouble() / rotRect.width.toDouble())
+                                            val ry = (p.y - rotRect.top) * (rotH.toDouble() / rotRect.height.toDouble())
+                                            SubjectMaskGeometry.rotatedCanvasToBaseNorm(rx, ry, bw, bh, transform)
+                                        }
+                                        currentOnCircleDrawn(normPts)
+                                    }
+                                }
+                            } finally {
+                                liveCirclePts = emptyList()
+                            }
+                            return@awaitEachGesture
+                        }
 
                         val startCrop = currentCrop
                         val cropScreen = cropToScreenRect(startCrop, rotRect, rotW, rotH)
@@ -437,6 +506,90 @@ fun CropStudioCanvas(
                 armLength = handleArmLengthPx,
                 strokeWidth = handleStrokePx
             )
+
+            // 5. Optional translucent subject mask overlay + active center anchor crosshair.
+            if (showSubjectOverlay && subjectOverlayImage != null) {
+                withTransform({
+                    if (hasRotation) {
+                        rotate(degrees = straightenDegrees, pivot = rotRectNow.center)
+                    }
+                    if (isFlippedHorizontal) {
+                        scale(scaleX = -1f, scaleY = 1f, pivot = rotRectNow.center)
+                    }
+                }) {
+                    drawImage(
+                        image = subjectOverlayImage,
+                        dstOffset = baseDstOffset,
+                        dstSize = baseDstSize,
+                        alpha = 0.36f
+                    )
+                }
+            }
+
+            if (showSubjectOverlay && subjectAnchorCanvasPoint != null) {
+                val ax = rotRectNow.left + subjectAnchorCanvasPoint.x * pxPerSrc
+                val ay = rotRectNow.top + subjectAnchorCanvasPoint.y * pxPerSrc
+                val r = 6.dp.toPx()
+                drawCircle(
+                    color = StudioColors.SubjectCyan,
+                    radius = r,
+                    center = Offset(ax, ay),
+                    style = Stroke(width = 1.8.dp.toPx())
+                )
+                drawLine(
+                    color = StudioColors.SubjectCyan,
+                    start = Offset(ax - r * 1.8f, ay),
+                    end = Offset(ax + r * 1.8f, ay),
+                    strokeWidth = 1.6.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = StudioColors.SubjectCyan,
+                    start = Offset(ax, ay - r * 1.8f),
+                    end = Offset(ax, ay + r * 1.8f),
+                    strokeWidth = 1.6.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // 6. Live glowing dashed loop while user draws a Circle-to-Select region.
+            if (liveCirclePts.size >= 2) {
+                val path = Path().apply {
+                    moveTo(liveCirclePts[0].x, liveCirclePts[0].y)
+                    for (i in 1 until liveCirclePts.size) {
+                        lineTo(liveCirclePts[i].x, liveCirclePts[i].y)
+                    }
+                }
+                drawPath(
+                    path = path,
+                    color = StudioColors.SubjectCyan,
+                    style = Stroke(
+                        width = 2.6.dp.toPx(),
+                        cap = StrokeCap.Round,
+                        join = StrokeJoin.Round,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 8f), 0f)
+                    )
+                )
+            }
+        }
+
+        if (isCircleSelectMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 10.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xC80E0E10))
+                    .border(1.dp, StudioColors.SubjectCyan.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = "Draw a circle around the object",
+                    color = StudioColors.SubjectCyan,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
     }
 }

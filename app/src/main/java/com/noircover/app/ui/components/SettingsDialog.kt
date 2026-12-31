@@ -28,6 +28,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -50,6 +52,8 @@ import com.noircover.app.data.ExportFormat
 import com.noircover.app.data.PickerPreferences
 import com.noircover.app.data.PrimaryPickerMode
 import com.noircover.app.data.ResolutionPreset
+import com.noircover.app.data.SubjectCenterAnchor
+import com.noircover.app.data.SubjectPreferences
 import com.noircover.app.imaging.ExternalGalleryApp
 import com.noircover.app.ui.theme.StudioColors
 
@@ -57,14 +61,18 @@ import com.noircover.app.ui.theme.StudioColors
 fun SettingsDialog(
     currentDefaults: ExportConfig,
     currentPickerPreferences: PickerPreferences,
+    currentSubjectPreferences: SubjectPreferences,
     installedGalleries: List<ExternalGalleryApp>,
     onDismiss: () -> Unit,
-    onSave: (ExportConfig, PickerPreferences) -> Unit
+    onSave: (ExportConfig, PickerPreferences, SubjectPreferences) -> Unit
 ) {
     var selectedPickerMode by remember { mutableStateOf(currentPickerPreferences.primaryMode) }
     var selectedGalleryPkg by remember { mutableStateOf(currentPickerPreferences.preferredGalleryPackage) }
     var selectedGalleryLabel by remember { mutableStateOf(currentPickerPreferences.preferredGalleryLabel) }
     var showGalleryMenu by remember { mutableStateOf(false) }
+
+    var subjectEnabledDefault by remember { mutableStateOf(currentSubjectPreferences.enabledByDefault) }
+    var subjectAnchorDefault by remember { mutableStateOf(currentSubjectPreferences.defaultAnchor) }
 
     var selectedPreset by remember { mutableStateOf(currentDefaults.preset) }
     var customText by remember { mutableStateOf(currentDefaults.customSize.toString()) }
@@ -225,7 +233,87 @@ fun SettingsDialog(
 
                 HorizontalDivider(thickness = 1.dp, color = StudioColors.Outline)
 
-                // Section 2: Export Defaults
+                // Section 2: Subject Detection
+                Text(
+                    text = "Subject Detection",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { subjectEnabledDefault = !subjectEnabledDefault }
+                        .padding(vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Auto Subject Detection",
+                            color = StudioColors.TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "Detect & center on the main object when opening photos and during Batch Export All.",
+                            color = StudioColors.TextSecondary,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        )
+                    }
+                    Switch(
+                        checked = subjectEnabledDefault,
+                        onCheckedChange = { subjectEnabledDefault = it },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = StudioColors.Background,
+                            checkedTrackColor = StudioColors.SubjectCyan,
+                            uncheckedThumbColor = StudioColors.TextSecondary,
+                            uncheckedTrackColor = StudioColors.SurfaceVariant
+                        )
+                    )
+                }
+                Text(
+                    text = "Default Center Anchor",
+                    color = StudioColors.TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SubjectCenterAnchor.entries.forEach { anchor ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { subjectAnchorDefault = anchor }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = subjectAnchorDefault == anchor,
+                                onClick = { subjectAnchorDefault = anchor },
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = StudioColors.SubjectCyan,
+                                    unselectedColor = StudioColors.TextSecondary
+                                )
+                            )
+                            Text(
+                                text = if (anchor == SubjectCenterAnchor.BOUNDING_BOX) {
+                                    "Bounding-Box Center (default)"
+                                } else {
+                                    "Pixel Center-of-Mass (Centroid)"
+                                },
+                                color = StudioColors.TextPrimary,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider(thickness = 1.dp, color = StudioColors.Outline)
+
+                // Section 3: Export Defaults
                 Text(
                     text = "Export Defaults",
                     color = StudioColors.TextPrimary,
@@ -358,7 +446,11 @@ fun SettingsDialog(
                         preferredGalleryPackage = selectedGalleryPkg,
                         preferredGalleryLabel = selectedGalleryLabel
                     )
-                    onSave(savedConfig, savedPicker)
+                    val savedSubject = SubjectPreferences(
+                        enabledByDefault = subjectEnabledDefault,
+                        defaultAnchor = subjectAnchorDefault
+                    )
+                    onSave(savedConfig, savedPicker, savedSubject)
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = StudioColors.TextPrimary,

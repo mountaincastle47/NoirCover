@@ -14,6 +14,8 @@ data class BatchItemDraft(
     val uriString: String,
     val crop: IntCropSquare? = null,
     val transform: ImageTransform = ImageTransform(),
+    val subjectMask: SubjectMask? = null,
+    val hasManualCrop: Boolean = false,
     val status: BatchItemStatus = BatchItemStatus.PENDING,
     val exportedUriString: String? = null,
     val exportedDisplayName: String? = null,
@@ -132,10 +134,17 @@ object BatchQueueController {
         state: BatchQueueState,
         index: Int,
         crop: IntCropSquare,
-        transform: ImageTransform
+        transform: ImageTransform,
+        subjectMask: SubjectMask? = state.items.getOrNull(index)?.subjectMask,
+        hasManualCrop: Boolean = state.items.getOrNull(index)?.hasManualCrop ?: false
     ): BatchQueueState {
         val current = state.items.getOrNull(index) ?: return state
-        val updated = current.copy(crop = crop, transform = transform)
+        val updated = current.copy(
+            crop = crop,
+            transform = transform,
+            subjectMask = subjectMask,
+            hasManualCrop = hasManualCrop
+        )
         return state.copy(
             items = state.items.toMutableList().apply { this[index] = updated }
         )

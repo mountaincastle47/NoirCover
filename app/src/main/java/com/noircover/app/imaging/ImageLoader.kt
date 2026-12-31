@@ -129,6 +129,48 @@ object ImageLoader {
         )
     }
 
+    suspend fun loadProxyBitmapForDetection(
+        context: Context,
+        uri: Uri,
+        meta: SourceImageMetadata,
+        maxEdge: Int = 512
+    ): Bitmap = withContext(Dispatchers.IO) {
+        val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.isMutableRequired = true
+                val iw = info.size.width
+                val ih = info.size.height
+                val maxDim = maxOf(iw, ih)
+                if (maxDim > maxEdge) {
+                    val scale = maxEdge.toFloat() / maxDim.toFloat()
+                    decoder.setTargetSize(
+                        (iw * scale).roundToInt().coerceAtLeast(1),
+                        (ih * scale).roundToInt().coerceAtLeast(1)
+                    )
+                }
+            }
+        } else {
+            var sample = 1
+            val maxRaw = maxOf(meta.rawWidth, meta.rawHeight)
+            while (maxRaw / sample > maxEdge) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sample
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+                inMutable = true
+            }
+            val bmp = context.contentResolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            } ?: throw IOException("Failed to decode detection proxy bitmap")
+            val flat = ensureFlattenedSoftwareArgb8888(bmp, recycleInput = true)
+            applyExifOrientationExact(flat, meta.exifOrientation, recycleInput = true)
+        }
+        ensureFlattenedSoftwareArgb8888(decoded, recycleInput = true)
+    }
+
     fun readExifOrientation(context: Context, uri: Uri): Int {
         return try {
             context.contentResolver.openInputStream(uri)?.use { stream ->
