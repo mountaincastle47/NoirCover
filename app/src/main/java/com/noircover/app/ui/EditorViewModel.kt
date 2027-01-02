@@ -13,6 +13,7 @@ import com.noircover.app.core.CropGeometry
 import com.noircover.app.core.ExifOrientationMapper
 import com.noircover.app.core.ImageTransform
 import com.noircover.app.core.IntCropSquare
+import com.noircover.app.core.InteractivePromptSession
 import com.noircover.app.core.MaskCombineMode
 import com.noircover.app.core.NormPoint
 import com.noircover.app.core.NudgeDirection
@@ -94,6 +95,8 @@ data class EditorUiState(
     val subjectNotFound: Boolean = false,
     val isDetectingSubject: Boolean = false,
     val isCircleSelectMode: Boolean = false,
+    val interactiveSession: InteractivePromptSession = InteractivePromptSession(),
+    val tapPinPositive: Boolean = true,
     val isRefineMaskOpen: Boolean = false,
     val batchQueue: BatchQueueState = BatchQueueState(),
     val batchExportProgress: BatchExportProgress? = null,
@@ -257,6 +260,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     subjectNotFound = false,
                     isDetectingSubject = false,
                     isCircleSelectMode = false,
+                    interactiveSession = InteractivePromptSession(),
+                    tapPinPositive = true,
                     isRefineMaskOpen = false,
                     batchExportProgress = null,
                     batchSummary = null,
@@ -451,6 +456,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                     subjectNotFound = false,
                     isDetectingSubject = false,
                     isCircleSelectMode = false,
+                    interactiveSession = InteractivePromptSession(),
+                    tapPinPositive = true,
                     isRefineMaskOpen = false,
                     batchQueue = queueWithDraft,
                     errorMessage = null
@@ -490,9 +497,12 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectControlTab(tab: EditorControlTab) {
         _uiState.update { state ->
+            val leavingSubject = tab != EditorControlTab.SUBJECT
             state.copy(
                 activeControlTab = tab,
-                isCircleSelectMode = if (tab == EditorControlTab.SUBJECT) state.isCircleSelectMode else false
+                isCircleSelectMode = if (leavingSubject) false else state.isCircleSelectMode,
+                interactiveSession = if (leavingSubject) InteractivePromptSession() else state.interactiveSession,
+                tapPinPositive = if (leavingSubject) true else state.tapPinPositive
             )
         }
     }
@@ -669,7 +679,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 isDetectingSubject = true,
-                subjectNotFound = false
+                subjectNotFound = false,
+                interactiveSession = InteractivePromptSession(),
+                tapPinPositive = true
             )
         }
         subjectJob = viewModelScope.launch {
@@ -732,7 +744,61 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     fun toggleCircleSelectMode() {
         _uiState.update { state ->
             if (!state.subjectEnabled) return@update state
-            state.copy(isCircleSelectMode = !state.isCircleSelectMode)
+            val nextMode = !state.isCircleSelectMode
+            state.copy(
+                isCircleSelectMode = nextMode,
+                interactiveSession = if (!nextMode) InteractivePromptSession() else state.interactiveSession,
+                tapPinPositive = if (!nextMode) true else state.tapPinPositive
+            )
+        }
+    }
+
+    fun setTapPinPolarity(positive: Boolean) {
+        _uiState.update { it.copy(tapPinPositive = positive) }
+    }
+
+    fun resetInteractiveSession() {
+        subjectJob?.cancel()
+        _uiState.update {
+            it.copy(
+                interactiveSession = InteractivePromptSession(),
+                tapPinPositive = true,
+                isDetectingSubject = false,
+                subjectNotFound = false
+            )
+        }
+    }
+
+    fun undoLastPromptPin() {
+        val state = _uiState.value
+        val loaded = state.loadedImage ?: return
+        if (state.interactiveSession.userPins.isEmpty()) return
+        subjectJob?.cancel()
+        val popped = state.interactiveSession.withoutLastPin()
+        if (popped.isEmpty) {
+            _uiState.update {
+                it.copy(
+                    interactiveSession = popped,
+                    isDetectingSubject = false,
+                    subjectNotFound = false
+                )
+            }
+            return
+        }
+        _uiState.update {
+            it.copy(
+                interactiveSession = popped,
+                isDetectingSubject = true,
+                subjectNotFound = false
+            )
+        }
+        subjectJob = viewModelScope.launch {
+            val result = subjectSegmenter.segmentFromSession(
+                sourceBitmap = loaded.previewBitmap,
+                session = popped,
+                cacheKey = loaded.uri
+            )
+            applyInteractiveSubjectResult(loaded, result)
         }
     }
 
@@ -740,11 +806,19 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val state = _uiState.value
         val loaded = state.loadedImage ?: return
         subjectJob?.cancel()
-        _uiState.update { it.copy(isDetectingSubject = true, subjectNotFound = false) }
+        val positive = if (state.interactiveSession.isEmpty) true else state.tapPinPositive
+        val nextSession = state.interactiveSession.withAddedPin(pointBaseNorm, positive)
+        _uiState.update {
+            it.copy(
+                interactiveSession = nextSession,
+                isDetectingSubject = true,
+                subjectNotFound = false
+            )
+        }
         subjectJob = viewModelScope.launch {
-            val result = subjectSegmenter.segmentFromTap(
+            val result = subjectSegmenter.segmentFromSession(
                 sourceBitmap = loaded.previewBitmap,
-                tapBaseNorm = pointBaseNorm,
+                session = nextSession,
                 cacheKey = loaded.uri
             )
             applyInteractiveSubjectResult(loaded, result)
@@ -756,11 +830,24 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         val loaded = state.loadedImage ?: return
         if (polygonBaseNorm.size < 3) return
         subjectJob?.cancel()
-        _uiState.update { it.copy(isDetectingSubject = true, subjectNotFound = false) }
+        val (mw, mh) = SubjectMaskGeometry.maskDimensionsFor(
+            loaded.previewBitmap.width,
+            loaded.previewBitmap.height,
+            SubjectMaskGeometry.DEFAULT_MASK_MAX_EDGE
+        )
+        val nextSession = InteractivePromptSession.fromCircle(polygonBaseNorm, mw, mh)
+        _uiState.update {
+            it.copy(
+                interactiveSession = nextSession,
+                tapPinPositive = true,
+                isDetectingSubject = true,
+                subjectNotFound = false
+            )
+        }
         subjectJob = viewModelScope.launch {
-            val result = subjectSegmenter.segmentFromCircle(
+            val result = subjectSegmenter.segmentFromSession(
                 sourceBitmap = loaded.previewBitmap,
-                polygonBaseNorm = polygonBaseNorm,
+                session = nextSession,
                 cacheKey = loaded.uri
             )
             applyInteractiveSubjectResult(loaded, result)
@@ -824,7 +911,9 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 subjectEngine = null,
                 subjectNotFound = false,
                 isDetectingSubject = false,
-                isCircleSelectMode = false
+                isCircleSelectMode = false,
+                interactiveSession = InteractivePromptSession(),
+                tapPinPositive = true
             )
         }
     }
@@ -833,6 +922,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update {
             it.copy(
                 isCircleSelectMode = false,
+                interactiveSession = InteractivePromptSession(),
+                tapPinPositive = true,
                 isRefineMaskOpen = true
             )
         }
@@ -845,6 +936,20 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
     suspend fun autoDetectMaskForRefine(): SubjectMask? {
         val loaded = _uiState.value.loadedImage ?: return null
         return subjectSegmenter.detectMainSubject(loaded.previewBitmap, loaded.uri)?.mask
+    }
+
+    suspend fun magicSessionForRefine(
+        existingMask: SubjectMask?,
+        session: InteractivePromptSession,
+        mode: MaskCombineMode
+    ): SubjectMask? {
+        val loaded = _uiState.value.loadedImage ?: return null
+        val res = subjectSegmenter.segmentFromSession(
+            sourceBitmap = loaded.previewBitmap,
+            session = session,
+            cacheKey = loaded.uri
+        ) ?: return null
+        return SubjectMaskGeometry.combineMasks(existingMask, res.mask, mode)
     }
 
     suspend fun magicTapForRefine(
@@ -1545,6 +1650,8 @@ class EditorViewModel(application: Application) : AndroidViewModel(application) 
                 subjectNotFound = false,
                 isDetectingSubject = false,
                 isCircleSelectMode = false,
+                interactiveSession = InteractivePromptSession(),
+                tapPinPositive = true,
                 isRefineMaskOpen = false,
                 activeExportConfig = current.defaultExportConfig,
                 batchQueue = BatchQueueState(),

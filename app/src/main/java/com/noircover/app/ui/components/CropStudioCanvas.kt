@@ -4,11 +4,16 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -50,6 +55,7 @@ import com.noircover.app.core.CropGeometry
 import com.noircover.app.core.ImageTransform
 import com.noircover.app.core.IntCropSquare
 import com.noircover.app.core.NormPoint
+import com.noircover.app.core.PromptPin
 import com.noircover.app.core.SubjectMaskGeometry
 import com.noircover.app.imaging.ParentalAdvisoryRenderer
 import com.noircover.app.ui.theme.StudioColors
@@ -83,6 +89,13 @@ fun CropStudioCanvas(
     subjectOverlayBitmap: Bitmap?,
     subjectAnchorCanvasPoint: Offset?,
     isCircleSelectMode: Boolean,
+    interactivePins: List<PromptPin> = emptyList(),
+    tapPinPositive: Boolean = true,
+    hasActiveSession: Boolean = false,
+    onSetTapPinPolarity: (Boolean) -> Unit = {},
+    onUndoPin: () -> Unit = {},
+    onResetSession: () -> Unit = {},
+    onDoneInteractive: () -> Unit = {},
     onTapSelect: (NormPoint) -> Unit,
     onCircleDrawn: (List<NormPoint>) -> Unit,
     badgeRenderer: ParentalAdvisoryRenderer,
@@ -572,6 +585,54 @@ fun CropStudioCanvas(
                 )
             }
 
+            // 5b. Interactive sticker-maker prompt pins (+ green / - red) in rotated canvas space.
+            if (isCircleSelectMode && interactivePins.isNotEmpty()) {
+                val pinTransform = ImageTransform(
+                    isFlippedHorizontal = isFlippedHorizontal,
+                    rotationDegrees = straightenDegrees
+                )
+                val pinRadius = 7.dp.toPx()
+                val pinOutline = 1.6.dp.toPx()
+                val glyphHalf = 3.2.dp.toPx()
+                val glyphStroke = 1.8.dp.toPx()
+                for (pin in interactivePins) {
+                    val (rx, ry) = SubjectMaskGeometry.baseNormToRotatedCanvas(
+                        nx = pin.point.x.toDouble(),
+                        ny = pin.point.y.toDouble(),
+                        baseW = baseWidth,
+                        baseH = baseHeight,
+                        transform = pinTransform
+                    )
+                    val sx = (rotRectNow.left + rx * pxPerSrc).toFloat()
+                    val sy = (rotRectNow.top + ry * pxPerSrc).toFloat()
+                    val center = Offset(sx, sy)
+                    val fillColor = if (pin.positive) Color(0xFF22C55E) else Color(0xFFEF4444)
+                    drawCircle(color = fillColor, radius = pinRadius, center = center)
+                    drawCircle(
+                        color = Color.White,
+                        radius = pinRadius,
+                        center = center,
+                        style = Stroke(width = pinOutline)
+                    )
+                    drawLine(
+                        color = Color.White,
+                        start = Offset(sx - glyphHalf, sy),
+                        end = Offset(sx + glyphHalf, sy),
+                        strokeWidth = glyphStroke,
+                        cap = StrokeCap.Round
+                    )
+                    if (pin.positive) {
+                        drawLine(
+                            color = Color.White,
+                            start = Offset(sx, sy - glyphHalf),
+                            end = Offset(sx, sy + glyphHalf),
+                            strokeWidth = glyphStroke,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+            }
+
             // 6. Live glowing dashed loop while user draws a Circle-to-Select region.
             if (liveCirclePts.size >= 2) {
                 val path = Path().apply {
@@ -614,23 +675,88 @@ fun CropStudioCanvas(
         }
 
         if (isCircleSelectMode) {
-            Box(
+            Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 10.dp)
+                    .padding(top = 8.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0xC80E0E10))
-                    .border(1.dp, StudioColors.SubjectCyan.copy(alpha = 0.7f), RoundedCornerShape(999.dp))
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .background(Color(0xD80E0E10))
+                    .border(1.dp, StudioColors.Outline, RoundedCornerShape(999.dp))
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "Tap or circle an object",
-                    color = StudioColors.SubjectCyan,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
+                InteractiveBarPill(
+                    label = "+ Add",
+                    active = tapPinPositive,
+                    activeBg = Color(0xFF22C55E),
+                    activeFg = Color(0xFF0A0A0C),
+                    borderColor = if (tapPinPositive) Color(0xFF22C55E) else StudioColors.Outline,
+                    onClick = { onSetTapPinPolarity(true) }
+                )
+                InteractiveBarPill(
+                    label = "− Cut",
+                    active = !tapPinPositive,
+                    activeBg = Color(0xFFEF4444),
+                    activeFg = Color.White,
+                    borderColor = if (!tapPinPositive) Color(0xFFEF4444) else StudioColors.Outline,
+                    onClick = { onSetTapPinPolarity(false) }
+                )
+                InteractiveBarPill(
+                    label = "Undo",
+                    enabled = interactivePins.isNotEmpty(),
+                    onClick = onUndoPin
+                )
+                InteractiveBarPill(
+                    label = "New",
+                    enabled = hasActiveSession,
+                    onClick = onResetSession
+                )
+                InteractiveBarPill(
+                    label = "Done",
+                    active = false,
+                    inactiveFg = Color(0xFF22D3EE),
+                    borderColor = Color(0xFF22D3EE).copy(alpha = 0.7f),
+                    onClick = onDoneInteractive
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun InteractiveBarPill(
+    label: String,
+    active: Boolean = false,
+    enabled: Boolean = true,
+    activeBg: Color = StudioColors.SubjectCyan,
+    activeFg: Color = StudioColors.Background,
+    inactiveFg: Color = StudioColors.TextPrimary,
+    borderColor: Color = StudioColors.Outline,
+    onClick: () -> Unit
+) {
+    val bg = if (active) activeBg else Color(0xFF1A1A1F)
+    val fg = when {
+        !enabled -> StudioColors.TextSecondary.copy(alpha = 0.4f)
+        active -> activeFg
+        else -> inactiveFg
+    }
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(bg)
+            .border(1.dp, if (enabled) borderColor else StudioColors.Outline.copy(alpha = 0.4f), RoundedCornerShape(999.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
     }
 }
 

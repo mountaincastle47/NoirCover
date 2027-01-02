@@ -332,10 +332,17 @@ fun MainScreen(
                             crop = crop,
                             gradedPreviewBitmap = state.gradedPreviewBitmap,
                             showGrid = state.showGrid,
-                            showSubjectOverlay = state.activeControlTab == EditorControlTab.SUBJECT && state.subjectEnabled,
+                            showSubjectOverlay = (state.activeControlTab == EditorControlTab.SUBJECT || state.isCircleSelectMode) && state.subjectEnabled,
                             subjectOverlayBitmap = state.subjectOverlayBitmap,
                             subjectAnchorCanvasPoint = subjectAnchorCanvasPoint,
                             isCircleSelectMode = state.isCircleSelectMode,
+                            interactivePins = state.interactiveSession.userPins,
+                            tapPinPositive = state.tapPinPositive,
+                            hasActiveSession = !state.interactiveSession.isEmpty,
+                            onSetTapPinPolarity = viewModel::setTapPinPolarity,
+                            onUndoPin = viewModel::undoLastPromptPin,
+                            onResetSession = viewModel::resetInteractiveSession,
+                            onDoneInteractive = viewModel::toggleCircleSelectMode,
                             onTapSelect = viewModel::onTapSelectPoint,
                             onCircleDrawn = viewModel::onCircleSelectDrawn,
                             badgeRenderer = viewModel.badgeRenderer,
@@ -428,11 +435,8 @@ fun MainScreen(
             maskWidth = maskW,
             maskHeight = maskH,
             onAutoDetect = { viewModel.autoDetectMaskForRefine() },
-            onMagicTapSegment = { currentMask, pt, mode ->
-                viewModel.magicTapForRefine(currentMask, pt, mode)
-            },
-            onMagicCircleSegment = { currentMask, pts, mode ->
-                viewModel.magicCircleForRefine(currentMask, pts, mode)
+            onMagicSessionSegment = { baseMask, session, mode ->
+                viewModel.magicSessionForRefine(baseMask, session, mode)
             },
             onDismiss = viewModel::closeRefineMask,
             onApply = { updatedMask, autoCenter ->

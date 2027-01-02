@@ -1,13 +1,136 @@
 package com.noircover.app.core
 
+import kotlin.math.PI
 import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
-import kotlin.math.PI
+
+data class PromptPin(
+    val point: NormPoint,
+    val positive: Boolean
+)
+
+/**
+ * Accumulates an optional drawn-circle bounding box plus chronological user refinement pins
+ * (`+` include / `−` exclude) for Instagram-sticker-style iterative SlimSAM segmentation.
+ */
+data class InteractivePromptSession(
+    val initialBoxNorm: FloatArray? = null,
+    val initialCircleMask: SubjectMask? = null,
+    val seedPins: List<PromptPin> = emptyList(),
+    val userPins: List<PromptPin> = emptyList()
+) {
+    val isEmpty: Boolean
+        get() = initialBoxNorm == null && seedPins.isEmpty() && userPins.isEmpty()
+
+    fun withAddedPin(point: NormPoint, positive: Boolean): InteractivePromptSession {
+        val clamped = NormPoint(point.x.coerceIn(0f, 1f), point.y.coerceIn(0f, 1f))
+        return copy(userPins = userPins + PromptPin(clamped, positive))
+    }
+
+    fun withoutLastPin(): InteractivePromptSession {
+        if (userPins.isEmpty()) return this
+        return copy(userPins = userPins.dropLast(1))
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is InteractivePromptSession) return false
+        val boxEq = (initialBoxNorm == null && other.initialBoxNorm == null) ||
+            (initialBoxNorm != null && other.initialBoxNorm != null && initialBoxNorm.contentEquals(other.initialBoxNorm))
+        return boxEq && initialCircleMask == other.initialCircleMask &&
+            seedPins == other.seedPins && userPins == other.userPins
+    }
+
+    override fun hashCode(): Int {
+        var r = initialBoxNorm?.contentHashCode() ?: 0
+        r = 31 * r + (initialCircleMask?.hashCode() ?: 0)
+        r = 31 * r + seedPins.hashCode()
+        r = 31 * r + userPins.hashCode()
+        return r
+    }
+
+    companion object {
+        fun fromCircle(
+            polygonBaseNorm: List<NormPoint>,
+            workW: Int,
+            workH: Int
+        ): InteractivePromptSession {
+            if (polygonBaseNorm.size < 3) {
+                return if (polygonBaseNorm.isNotEmpty()) {
+                    InteractivePromptSession().withAddedPin(polygonBaseNorm[0], true)
+                } else {
+                    InteractivePromptSession()
+                }
+            }
+            val polyWorkPts = polygonBaseNorm.map {
+                (it.x.coerceIn(0f, 1f) * workW).coerceIn(0f, (workW - 1).toFloat()) to
+                    (it.y.coerceIn(0f, 1f) * workH).coerceIn(0f, (workH - 1).toFloat())
+            }
+            val circleMask = SubjectMaskGeometry.rasterizePolygon(workW, workH, polyWorkPts)
+            val (bounds, fallbackCenter) = SubjectMaskGeometry.polygonBoundsAndCentroid(polyWorkPts, workW, workH)
+                ?: return InteractivePromptSession().withAddedPin(polygonBaseNorm[0], true)
+
+            val boxNorm = floatArrayOf(
+                (bounds.left.toFloat() / workW.toFloat()).coerceIn(0f, 1f),
+                (bounds.top.toFloat() / workH.toFloat()).coerceIn(0f, 1f),
+                (bounds.right.toFloat() / workW.toFloat()).coerceIn(0f, 1f),
+                (bounds.bottom.toFloat() / workH.toFloat()).coerceIn(0f, 1f)
+            )
+
+            val seeds = ArrayList<PromptPin>(10)
+            val interior = OnnxSegmentationCodec.selectWellSpacedInteriorPoints(circleMask, bounds, maxPoints = 3)
+            if (interior.isEmpty()) {
+                val c = SubjectMaskGeometry.maskCentroid(circleMask) ?: fallbackCenter
+                seeds.add(
+                    PromptPin(
+                        NormPoint(
+                            (c.first / workW.toFloat()).coerceIn(0f, 1f),
+                            (c.second / workH.toFloat()).coerceIn(0f, 1f)
+                        ),
+                        positive = true
+                    )
+                )
+            } else {
+                for (pt in interior) seeds.add(PromptPin(pt, positive = true))
+            }
+
+            val cx = (bounds.left + bounds.right) * 0.5f
+            val cy = (bounds.top + bounds.bottom) * 0.5f
+            val rx = max(4f, bounds.width * 0.60f)
+            val ry = max(4f, bounds.height * 0.60f)
+            val ringCount = 6
+            for (i in 0 until ringCount) {
+                val theta = (2.0 * PI * i) / ringCount.toDouble()
+                val ix = (cx + cos(theta).toFloat() * rx).roundToInt()
+                val iy = (cy + sin(theta).toFloat() * ry).roundToInt()
+                if (ix in 0 until workW && iy in 0 until workH && circleMask.pixels[iy * workW + ix].toInt() == 0) {
+                    seeds.add(
+                        PromptPin(
+                            NormPoint(
+                                ((ix + 0.5f) / workW.toFloat()).coerceIn(0f, 1f),
+                                ((iy + 0.5f) / workH.toFloat()).coerceIn(0f, 1f)
+                            ),
+                            positive = false
+                        )
+                    )
+                }
+            }
+
+            return InteractivePromptSession(
+                initialBoxNorm = boxNorm,
+                initialCircleMask = circleMask,
+                seedPins = seeds,
+                userPins = emptyList()
+            )
+        }
+    }
+}
 
 data class SamImageTransform(
     val origW: Int,
@@ -24,6 +147,8 @@ data class SamPrompt(
     val numPoints: Int,
     val isCirclePrompt: Boolean,
     val anchorNorm: NormPoint,
+    val positiveNorms: List<NormPoint> = listOf(anchorNorm),
+    val negativeNorms: List<NormPoint> = emptyList(),
     val circleMask: SubjectMask? = null
 ) {
     override fun equals(other: Any?): Boolean {
@@ -32,6 +157,8 @@ data class SamPrompt(
         return numPoints == other.numPoints &&
             isCirclePrompt == other.isCirclePrompt &&
             anchorNorm == other.anchorNorm &&
+            positiveNorms == other.positiveNorms &&
+            negativeNorms == other.negativeNorms &&
             points.contentEquals(other.points) &&
             labels.contentEquals(other.labels) &&
             circleMask == other.circleMask
@@ -43,13 +170,15 @@ data class SamPrompt(
         result = 31 * result + numPoints
         result = 31 * result + isCirclePrompt.hashCode()
         result = 31 * result + anchorNorm.hashCode()
+        result = 31 * result + positiveNorms.hashCode()
+        result = 31 * result + negativeNorms.hashCode()
         result = 31 * result + (circleMask?.hashCode() ?: 0)
         return result
     }
 }
 
 /**
- * Pure-Kotlin tensor preprocessing, prompt encoding, and mask post-processing for
+ * Pure-Kotlin tensor preprocessing, iterative prompt encoding, and mask post-processing for
  * RMBG-1.4 (`model_quantized.onnx`) and SlimSAM-77 (`vision_encoder_quantized.onnx` +
  * `prompt_encoder_mask_decoder_quantized.onnx`).
  */
@@ -58,7 +187,6 @@ object OnnxSegmentationCodec {
     const val RMBG_INPUT_SIZE = 1024
     const val SAM_PAD_SIZE = 1024
 
-    // Standard ImageNet normalization used by Xenova/slimsam-77-uniform preprocessor_config.json.
     private const val IMAGENET_MEAN_R = 0.485f
     private const val IMAGENET_MEAN_G = 0.456f
     private const val IMAGENET_MEAN_B = 0.406f
@@ -66,16 +194,11 @@ object OnnxSegmentationCodec {
     private const val IMAGENET_INV_STD_G = 1f / 0.224f
     private const val IMAGENET_INV_STD_B = 1f / 0.225f
 
-    // SAM sparse prompt label IDs (matching Hugging Face SamPromptEncoder).
     const val SAM_LABEL_NEGATIVE = 0L
     const val SAM_LABEL_POSITIVE = 1L
     const val SAM_LABEL_BOX_TOP_LEFT = 2L
     const val SAM_LABEL_BOX_BOTTOM_RIGHT = 3L
 
-    /**
-     * Packs ARGB pixels into RMBG-1.4 NCHW tensor `[1, 3, targetSize, targetSize]`,
-     * bilinearly resized and normalized to `[-0.5, 0.5]`: `(channel / 255f) - 0.5f`.
-     */
     fun packRmbgInput(
         argbPixels: IntArray,
         width: Int,
@@ -143,10 +266,6 @@ object OnnxSegmentationCodec {
         return out
     }
 
-    /**
-     * Decodes RMBG-1.4 `[1, 1, mapH, mapW]` saliency map into a clean binary mask at `(targetW, targetH)`,
-     * keeping all prominent foreground components (`>= 15%` of largest component area) while dropping tiny speckles.
-     */
     fun decodeRmbgOutput(
         rawMap: FloatArray,
         mapW: Int,
@@ -216,10 +335,6 @@ object OnnxSegmentationCodec {
         return SubjectMaskGeometry.morphCloseAndClean(filtered)
     }
 
-    /**
-     * Retains all 4-connected foreground components whose area is at least
-     * `max(minComponentPixels, largestArea * minRatioOfLargest)`.
-     */
     fun filterProminentForegroundGroup(
         mask: SubjectMask,
         minRatioOfLargest: Double = 0.15,
@@ -246,29 +361,25 @@ object OnnxSegmentationCodec {
                 if (x > 0) {
                     val n = idx - 1
                     if (src[n].toInt() != 0 && visited[n].toInt() == 0) {
-                        visited[n] = 1
-                        queue[tail++] = n
+                        visited[n] = 1; queue[tail++] = n
                     }
                 }
                 if (x + 1 < w) {
                     val n = idx + 1
                     if (src[n].toInt() != 0 && visited[n].toInt() == 0) {
-                        visited[n] = 1
-                        queue[tail++] = n
+                        visited[n] = 1; queue[tail++] = n
                     }
                 }
                 if (y > 0) {
                     val n = idx - w
                     if (src[n].toInt() != 0 && visited[n].toInt() == 0) {
-                        visited[n] = 1
-                        queue[tail++] = n
+                        visited[n] = 1; queue[tail++] = n
                     }
                 }
                 if (y + 1 < h) {
                     val n = idx + w
                     if (src[n].toInt() != 0 && visited[n].toInt() == 0) {
-                        visited[n] = 1
-                        queue[tail++] = n
+                        visited[n] = 1; queue[tail++] = n
                     }
                 }
             }
@@ -286,9 +397,6 @@ object OnnxSegmentationCodec {
         return SubjectMask(w, h, out)
     }
 
-    /**
-     * Aspect-ratio-preserving longest-edge resize transform for SlimSAM-77 (`padSize = 1024`).
-     */
     fun computeSamTransform(
         origW: Int,
         origH: Int,
@@ -298,20 +406,9 @@ object OnnxSegmentationCodec {
         val scale = padSize.toFloat() / max(origW, origH).toFloat()
         val scaledW = (origW * scale).roundToInt().coerceIn(1, padSize)
         val scaledH = (origH * scale).roundToInt().coerceIn(1, padSize)
-        return SamImageTransform(
-            origW = origW,
-            origH = origH,
-            scaledW = scaledW,
-            scaledH = scaledH,
-            scale = scale,
-            padSize = padSize
-        )
+        return SamImageTransform(origW, origH, scaledW, scaledH, scale, padSize)
     }
 
-    /**
-     * Packs ARGB pixels into SlimSAM NCHW tensor `[1, 3, padSize, padSize]` with aspect-preserving resize
-     * to `(scaledW, scaledH)`, ImageNet normalization, and zero-padding on bottom/right.
-     */
     fun packSamInput(
         argbPixels: IntArray,
         origW: Int,
@@ -380,48 +477,11 @@ object OnnxSegmentationCodec {
         return out
     }
 
-    /**
-     * Builds a single-point positive SAM prompt from normalized base-image coordinates.
-     */
-    fun buildTapPrompt(
-        tapBaseNorm: NormPoint,
+    fun buildSessionPrompt(
+        session: InteractivePromptSession,
         transform: SamImageTransform
-    ): SamPrompt {
-        val sx = (tapBaseNorm.x.coerceIn(0f, 1f) * transform.scaledW)
-            .coerceIn(0f, (transform.scaledW - 1).toFloat())
-        val sy = (tapBaseNorm.y.coerceIn(0f, 1f) * transform.scaledH)
-            .coerceIn(0f, (transform.scaledH - 1).toFloat())
-        return SamPrompt(
-            points = floatArrayOf(sx, sy),
-            labels = longArrayOf(SAM_LABEL_POSITIVE),
-            numPoints = 1,
-            isCirclePrompt = false,
-            anchorNorm = NormPoint(tapBaseNorm.x.coerceIn(0f, 1f), tapBaseNorm.y.coerceIn(0f, 1f))
-        )
-    }
-
-    /**
-     * Builds a high-precision SAM prompt from a user-drawn circle/lasso polygon:
-     * - Bounding box corners (`label = 2` top-left, `label = 3` bottom-right)
-     * - 1–5 interior positive points (`label = 1`) sampled inside the rasterized polygon
-     * - Up to 8 exterior negative ring points (`label = 0`) just outside the polygon to block background bleed
-     */
-    fun buildCirclePrompt(
-        polygonBaseNorm: List<NormPoint>,
-        workW: Int,
-        workH: Int,
-        transform: SamImageTransform
-    ): SamPrompt {
-        require(polygonBaseNorm.size >= 3) { "Circle polygon requires at least 3 points" }
-
-        val polyWorkPts = polygonBaseNorm.map {
-            (it.x.coerceIn(0f, 1f) * workW).coerceIn(0f, (workW - 1).toFloat()) to
-                (it.y.coerceIn(0f, 1f) * workH).coerceIn(0f, (workH - 1).toFloat())
-        }
-        val circleMask = SubjectMaskGeometry.rasterizePolygon(workW, workH, polyWorkPts)
-        val (bounds, fallbackCenter) = SubjectMaskGeometry.polygonBoundsAndCentroid(polyWorkPts, workW, workH)
-            ?: return buildTapPrompt(polygonBaseNorm[0], transform)
-
+    ): SamPrompt? {
+        if (session.isEmpty) return null
         val toSamX = { nx: Float ->
             (nx.coerceIn(0f, 1f) * transform.scaledW).coerceIn(0f, (transform.scaledW - 1).toFloat())
         }
@@ -429,70 +489,96 @@ object OnnxSegmentationCodec {
             (ny.coerceIn(0f, 1f) * transform.scaledH).coerceIn(0f, (transform.scaledH - 1).toFloat())
         }
 
-        val x1Norm = bounds.left.toFloat() / workW.toFloat()
-        val y1Norm = bounds.top.toFloat() / workH.toFloat()
-        val x2Norm = bounds.right.toFloat() / workW.toFloat()
-        val y2Norm = bounds.bottom.toFloat() / workH.toFloat()
-
         val ptsList = ArrayList<Float>(32)
         val lblList = ArrayList<Long>(16)
+        val posNorms = ArrayList<NormPoint>(8)
+        val negNorms = ArrayList<NormPoint>(8)
 
-        // 1. Box corners (SAM labels 2 = top-left, 3 = bottom-right).
-        ptsList.add(toSamX(x1Norm)); ptsList.add(toSamY(y1Norm)); lblList.add(SAM_LABEL_BOX_TOP_LEFT)
-        ptsList.add(toSamX(x2Norm)); ptsList.add(toSamY(y2Norm)); lblList.add(SAM_LABEL_BOX_BOTTOM_RIGHT)
+        val baseBox = session.initialBoxNorm?.copyOf()
+        if (baseBox != null) {
+            for (pin in session.userPins) {
+                if (pin.positive) {
+                    baseBox[0] = min(baseBox[0], (pin.point.x - 0.02f).coerceIn(0f, 1f))
+                    baseBox[1] = min(baseBox[1], (pin.point.y - 0.02f).coerceIn(0f, 1f))
+                    baseBox[2] = max(baseBox[2], (pin.point.x + 0.02f).coerceIn(0f, 1f))
+                    baseBox[3] = max(baseBox[3], (pin.point.y + 0.02f).coerceIn(0f, 1f))
+                }
+            }
+            ptsList.add(toSamX(baseBox[0])); ptsList.add(toSamY(baseBox[1])); lblList.add(SAM_LABEL_BOX_TOP_LEFT)
+            ptsList.add(toSamX(baseBox[2])); ptsList.add(toSamY(baseBox[3])); lblList.add(SAM_LABEL_BOX_BOTTOM_RIGHT)
+        }
 
-        // 2. Interior positive points (up to 5 well-spaced points strictly inside polygon).
-        val centroid = SubjectMaskGeometry.maskCentroid(circleMask) ?: fallbackCenter
-        val anchorNorm = NormPoint(
-            x = (centroid.first / workW.toFloat()).coerceIn(0f, 1f),
-            y = (centroid.second / workH.toFloat()).coerceIn(0f, 1f)
-        )
-        val interior = selectWellSpacedInteriorPoints(circleMask, bounds, maxPoints = 5)
-        if (interior.isEmpty()) {
-            ptsList.add(toSamX(anchorNorm.x))
-            ptsList.add(toSamY(anchorNorm.y))
-            lblList.add(SAM_LABEL_POSITIVE)
+        val activePins: List<PromptPin> = if (session.userPins.isEmpty()) {
+            session.seedPins
+        } else if (session.userPins.any { it.positive }) {
+            session.userPins
         } else {
-            for (pt in interior) {
-                ptsList.add(toSamX(pt.x))
-                ptsList.add(toSamY(pt.y))
+            // Only negative pins added after a circle -> keep non-conflicting interior positive seeds.
+            val kept = ArrayList<PromptPin>()
+            for (sp in session.seedPins) {
+                if (!sp.positive) continue
+                val closeToNeg = session.userPins.any { up ->
+                    !up.positive && hypot(sp.point.x - up.point.x, sp.point.y - up.point.y) < 0.08f
+                }
+                if (!closeToNeg) kept.add(sp)
+            }
+            kept.addAll(session.userPins)
+            kept
+        }
+
+        for (i in activePins.indices) {
+            val pin = activePins[i]
+            val superseded = ((i + 1) until activePins.size).any { j ->
+                val later = activePins[j]
+                later.positive != pin.positive &&
+                    hypot(later.point.x - pin.point.x, later.point.y - pin.point.y) < 0.055f
+            }
+            if (superseded) continue
+            ptsList.add(toSamX(pin.point.x))
+            ptsList.add(toSamY(pin.point.y))
+            if (pin.positive) {
                 lblList.add(SAM_LABEL_POSITIVE)
-            }
-        }
-
-        // 3. Exterior negative ring points (strictly outside polygon, ~10% of box span beyond box/edge).
-        val cx = (bounds.left + bounds.right) * 0.5f
-        val cy = (bounds.top + bounds.bottom) * 0.5f
-        val rx = max(4f, bounds.width * 0.60f)
-        val ry = max(4f, bounds.height * 0.60f)
-        val ringCount = 8
-        for (i in 0 until ringCount) {
-            val theta = (2.0 * PI * i) / ringCount.toDouble()
-            val px = (cx + cos(theta).toFloat() * rx)
-            val py = (cy + sin(theta).toFloat() * ry)
-            val ix = px.roundToInt()
-            val iy = py.roundToInt()
-            // Keep strictly inside image bounds and strictly outside the drawn polygon.
-            if (ix in 0 until workW && iy in 0 until workH && circleMask.pixels[iy * workW + ix].toInt() == 0) {
-                val nx = (ix + 0.5f) / workW.toFloat()
-                val ny = (iy + 0.5f) / workH.toFloat()
-                ptsList.add(toSamX(nx))
-                ptsList.add(toSamY(ny))
+                posNorms.add(pin.point)
+            } else {
                 lblList.add(SAM_LABEL_NEGATIVE)
+                negNorms.add(pin.point)
             }
         }
 
+        if (lblList.isEmpty()) return null
+        val isInitialCircle = session.initialCircleMask != null && session.userPins.isEmpty()
+        val anchor = posNorms.firstOrNull() ?: NormPoint(0.5f, 0.5f)
         return SamPrompt(
             points = ptsList.toFloatArray(),
             labels = lblList.toLongArray(),
             numPoints = lblList.size,
-            isCirclePrompt = true,
-            anchorNorm = anchorNorm,
-            circleMask = circleMask
+            isCirclePrompt = isInitialCircle,
+            anchorNorm = anchor,
+            positiveNorms = posNorms,
+            negativeNorms = negNorms,
+            circleMask = if (isInitialCircle) session.initialCircleMask else null
         )
     }
 
-    private fun selectWellSpacedInteriorPoints(
+    fun buildTapPrompt(
+        tapBaseNorm: NormPoint,
+        transform: SamImageTransform
+    ): SamPrompt = buildSessionPrompt(
+        InteractivePromptSession().withAddedPin(tapBaseNorm, true),
+        transform
+    )!!
+
+    fun buildCirclePrompt(
+        polygonBaseNorm: List<NormPoint>,
+        workW: Int,
+        workH: Int,
+        transform: SamImageTransform
+    ): SamPrompt = buildSessionPrompt(
+        InteractivePromptSession.fromCircle(polygonBaseNorm, workW, workH),
+        transform
+    )!!
+
+    internal fun selectWellSpacedInteriorPoints(
         mask: SubjectMask,
         bounds: IntBounds,
         maxPoints: Int
@@ -511,24 +597,13 @@ object OnnxSegmentationCodec {
             }
         }
 
-        // Centroid first.
-        SubjectMaskGeometry.maskCentroid(mask)?.let { (mx, my) ->
-            tryAdd(mx.toInt(), my.toInt())
-        }
-
-        // 4 quadrant points offset toward interior.
+        SubjectMaskGeometry.maskCentroid(mask)?.let { (mx, my) -> tryAdd(mx.toInt(), my.toInt()) }
         val bw = bounds.width.toFloat()
         val bh = bounds.height.toFloat()
-        val offsets = arrayOf(
-            0.33f to 0.33f,
-            0.67f to 0.33f,
-            0.33f to 0.67f,
-            0.67f to 0.67f
-        )
+        val offsets = arrayOf(0.33f to 0.33f, 0.67f to 0.33f, 0.33f to 0.67f, 0.67f to 0.67f)
         for ((ox, oy) in offsets) {
             tryAdd((bounds.left + bw * ox).toInt(), (bounds.top + bh * oy).toInt())
         }
-
         if (candidates.isEmpty()) {
             return SubjectMaskGeometry.sampleInteriorPoints(mask, maxPoints = maxPoints)
         }
@@ -540,10 +615,6 @@ object OnnxSegmentationCodec {
         }
     }
 
-    /**
-     * Unpads SlimSAM's `[1, 1, numMasks, maskH, maskW]` logits from `(scaledW/pad, scaledH/pad)` back to
-     * exact `(targetW, targetH)` and picks the highest-scoring mask matching the tap or circle prompt.
-     */
     fun decodeSamMultiMask(
         predMasks: FloatArray,
         iouScores: FloatArray,
@@ -563,9 +634,6 @@ object OnnxSegmentationCodec {
         val validH = (transform.scaledH.toFloat() / transform.padSize.toFloat()) * maskH.toFloat()
         val maxValidX = (maskW - 1).toFloat()
         val maxValidY = (maskH - 1).toFloat()
-
-        val anchorX = (prompt.anchorNorm.x * targetW).toInt().coerceIn(0, targetW - 1)
-        val anchorY = (prompt.anchorNorm.y * targetH).toInt().coerceIn(0, targetH - 1)
         val totalPx = (targetW * targetH).toDouble()
 
         val circleMaskAligned = prompt.circleMask?.let {
@@ -612,22 +680,33 @@ object OnnxSegmentationCodec {
             val iouPred = iouScores[m].toDouble().coerceIn(0.0, 1.5)
             val candidate = SubjectMask(targetW, targetH, out)
 
+            val posRecall = if (prompt.positiveNorms.isEmpty()) 1.0 else {
+                prompt.positiveNorms.count { p ->
+                    val ax = (p.x * targetW).toInt().coerceIn(0, targetW - 1)
+                    val ay = (p.y * targetH).toInt().coerceIn(0, targetH - 1)
+                    out[ay * targetW + ax].toInt() != 0
+                }.toDouble() / prompt.positiveNorms.size.toDouble()
+            }
+            val negReject = if (prompt.negativeNorms.isEmpty()) 1.0 else {
+                prompt.negativeNorms.count { p ->
+                    val ax = (p.x * targetW).toInt().coerceIn(0, targetW - 1)
+                    val ay = (p.y * targetH).toInt().coerceIn(0, targetH - 1)
+                    out[ay * targetW + ax].toInt() == 0
+                }.toDouble() / prompt.negativeNorms.size.toDouble()
+            }
+
             val score = if (prompt.isCirclePrompt && circleMaskAligned != null) {
                 val overlapIoU = SubjectMaskGeometry.computeIoU(candidate, circleMaskAligned)
                 val containment = SubjectMaskGeometry.computeContainment(candidate, circleMaskAligned)
                 if (areaFrac > 0.96 || areaFrac < 0.001) {
                     -10.0 + iouPred
                 } else {
-                    iouPred * 0.50 + overlapIoU * 0.35 + containment * 0.15
+                    iouPred * 0.45 + overlapIoU * 0.30 + containment * 0.10 + posRecall * 0.10 + negReject * 0.05
                 }
             } else {
-                val containsAnchor = out[anchorY * targetW + anchorX].toInt() != 0
-                val validFrac = areaFrac in 0.002..0.92
-                var s = iouPred
-                if (containsAnchor) s += 0.35
-                if (!validFrac) s -= 1.0
-                // Slightly prefer whole-object mask over tiny sub-part when confidence is comparable.
-                if (areaFrac >= 0.02) s += 0.06
+                var s = iouPred * 0.65 + posRecall * 0.35 + negReject * 0.30
+                if (areaFrac !in 0.001..0.95) s -= 1.0
+                if (areaFrac >= 0.02) s += 0.04
                 s
             }
 
@@ -639,76 +718,83 @@ object OnnxSegmentationCodec {
 
         val chosen = bestMask ?: return null
         val cleaned = if (prompt.isCirclePrompt && circleMaskAligned != null) {
-            keepComponentsOverlappingSeed(chosen, circleMaskAligned, anchorX, anchorY)
+            keepComponentsOverlappingSeed(chosen, circleMaskAligned, prompt.positiveNorms)
+        } else if (prompt.positiveNorms.isNotEmpty()) {
+            keepComponentsForPositivePoints(chosen, prompt.positiveNorms)
         } else {
-            keepComponentAtPointOrLargest(chosen, anchorX, anchorY)
+            SubjectMaskGeometry.keepLargestComponent(chosen, minPixels = 8)
         }
         if (cleaned.isEmpty()) return null
         return SubjectMaskGeometry.morphCloseAndClean(cleaned)
     }
 
-    private fun keepComponentAtPointOrLargest(mask: SubjectMask, ax: Int, ay: Int): SubjectMask {
+    private fun keepComponentsForPositivePoints(
+        mask: SubjectMask,
+        positiveNorms: List<NormPoint>
+    ): SubjectMask {
         val w = mask.width
         val h = mask.height
         val src = mask.pixels
-        val anchorIdx = ay * w + ax
+        val rMax = max(3, min(w, h) / 40)
+        val visited = ByteArray(w * h)
+        val queue = IntArray(w * h)
+        var keptAny = false
 
-        // Search small radius around tap point in case tap landed 1-2 px off an edge.
-        var seed = if (src[anchorIdx].toInt() != 0) anchorIdx else -1
-        if (seed < 0) {
-            val rMax = max(3, min(w, h) / 40)
-            search@ for (r in 1..rMax) {
-                val y0 = (ay - r).coerceAtLeast(0)
-                val y1 = (ay + r).coerceAtMost(h - 1)
-                val x0 = (ax - r).coerceAtLeast(0)
-                val x1 = (ax + r).coerceAtMost(w - 1)
-                for (y in y0..y1) {
-                    val row = y * w
-                    for (x in x0..x1) {
-                        if (src[row + x].toInt() != 0) {
-                            seed = row + x
-                            break@search
+        for (p in positiveNorms) {
+            val ax = (p.x * w).toInt().coerceIn(0, w - 1)
+            val ay = (p.y * h).toInt().coerceIn(0, h - 1)
+            val anchorIdx = ay * w + ax
+
+            var seed = if (src[anchorIdx].toInt() != 0) anchorIdx else -1
+            if (seed < 0) {
+                search@ for (r in 1..rMax) {
+                    val y0 = (ay - r).coerceAtLeast(0)
+                    val y1 = (ay + r).coerceAtMost(h - 1)
+                    val x0 = (ax - r).coerceAtLeast(0)
+                    val x1 = (ax + r).coerceAtMost(w - 1)
+                    for (y in y0..y1) {
+                        val row = y * w
+                        for (x in x0..x1) {
+                            if (src[row + x].toInt() != 0) {
+                                seed = row + x
+                                break@search
+                            }
                         }
                     }
                 }
             }
-        }
+            if (seed < 0 || visited[seed].toInt() != 0) continue
 
-        if (seed < 0) {
-            return SubjectMaskGeometry.keepLargestComponent(mask, minPixels = 8)
+            var head = 0
+            var tail = 0
+            visited[seed] = 1
+            queue[tail++] = seed
+            while (head < tail) {
+                val idx = queue[head++]
+                val x = idx % w
+                val y = idx / w
+                if (x > 0 && src[idx - 1].toInt() != 0 && visited[idx - 1].toInt() == 0) {
+                    visited[idx - 1] = 1; queue[tail++] = idx - 1
+                }
+                if (x + 1 < w && src[idx + 1].toInt() != 0 && visited[idx + 1].toInt() == 0) {
+                    visited[idx + 1] = 1; queue[tail++] = idx + 1
+                }
+                if (y > 0 && src[idx - w].toInt() != 0 && visited[idx - w].toInt() == 0) {
+                    visited[idx - w] = 1; queue[tail++] = idx - w
+                }
+                if (y + 1 < h && src[idx + w].toInt() != 0 && visited[idx + w].toInt() == 0) {
+                    visited[idx + w] = 1; queue[tail++] = idx + w
+                }
+            }
+            if (tail >= 8) keptAny = true
         }
-
-        val visited = ByteArray(w * h)
-        val queue = IntArray(w * h)
-        var head = 0
-        var tail = 0
-        visited[seed] = 1
-        queue[tail++] = seed
-        while (head < tail) {
-            val idx = queue[head++]
-            val x = idx % w
-            val y = idx / w
-            if (x > 0 && src[idx - 1].toInt() != 0 && visited[idx - 1].toInt() == 0) {
-                visited[idx - 1] = 1; queue[tail++] = idx - 1
-            }
-            if (x + 1 < w && src[idx + 1].toInt() != 0 && visited[idx + 1].toInt() == 0) {
-                visited[idx + 1] = 1; queue[tail++] = idx + 1
-            }
-            if (y > 0 && src[idx - w].toInt() != 0 && visited[idx - w].toInt() == 0) {
-                visited[idx - w] = 1; queue[tail++] = idx - w
-            }
-            if (y + 1 < h && src[idx + w].toInt() != 0 && visited[idx + w].toInt() == 0) {
-                visited[idx + w] = 1; queue[tail++] = idx + w
-            }
-        }
-        return if (tail >= 8) SubjectMask(w, h, visited) else SubjectMaskGeometry.keepLargestComponent(mask, 8)
+        return if (keptAny) SubjectMask(w, h, visited) else SubjectMaskGeometry.keepLargestComponent(mask, 8)
     }
 
     private fun keepComponentsOverlappingSeed(
         mask: SubjectMask,
         seedMask: SubjectMask,
-        ax: Int,
-        ay: Int
+        positiveNorms: List<NormPoint>
     ): SubjectMask {
         val w = mask.width
         val h = mask.height
@@ -749,6 +835,6 @@ object OnnxSegmentationCodec {
                 keptAny = true
             }
         }
-        return if (keptAny) SubjectMask(w, h, out) else keepComponentAtPointOrLargest(mask, ax, ay)
+        return if (keptAny) SubjectMask(w, h, out) else keepComponentsForPositivePoints(mask, positiveNorms)
     }
 }

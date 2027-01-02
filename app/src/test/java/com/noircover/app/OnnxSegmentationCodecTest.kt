@@ -1,5 +1,6 @@
 package com.noircover.app
 
+import com.noircover.app.core.InteractivePromptSession
 import com.noircover.app.core.NormPoint
 import com.noircover.app.core.OnnxSegmentationCodec
 import com.noircover.app.core.SubjectMask
@@ -147,5 +148,94 @@ class OnnxSegmentationCodecTest {
         assertEquals(201, m.height)
         assertEquals(1, m.pixels[100 * 101 + 50].toInt()) // center selected
         assertEquals(0, m.pixels[5 * 101 + 5].toInt())     // corner background
+    }
+
+    @Test
+    fun interactiveSession_accumulatesPins_supersedesConflictingPin_andUndoesCleanly() {
+        val t = OnnxSegmentationCodec.computeSamTransform(origW = 1000, origH = 1000, padSize = 1024)
+        val s0 = InteractivePromptSession()
+        assertTrue(s0.isEmpty)
+
+        val s1 = s0.withAddedPin(NormPoint(0.25f, 0.50f), positive = true)
+        val s2 = s1.withAddedPin(NormPoint(0.75f, 0.50f), positive = true)
+        val s3 = s2.withAddedPin(NormPoint(0.76f, 0.51f), positive = false)
+        assertEquals(3, s3.userPins.size)
+
+        val prompt = OnnxSegmentationCodec.buildSessionPrompt(s3, t)
+        assertNotNull(prompt)
+        // Earlier positive pin at (0.75, 0.50) is superseded by negative pin at (0.76, 0.51).
+        assertEquals(2, prompt!!.numPoints)
+        assertEquals(1, prompt.positiveNorms.size)
+        assertEquals(1, prompt.negativeNorms.size)
+        assertEquals(0.25f, prompt.positiveNorms[0].x, 1e-4f)
+        assertEquals(0.76f, prompt.negativeNorms[0].x, 1e-4f)
+
+        // Lossless undo restores the exact prior 2 positive pins.
+        val undone = s3.withoutLastPin()
+        assertEquals(2, undone.userPins.size)
+        val pUndone = OnnxSegmentationCodec.buildSessionPrompt(undone, t)!!
+        assertEquals(2, pUndone.numPoints)
+        assertEquals(2, pUndone.positiveNorms.size)
+        assertEquals(0, pUndone.negativeNorms.size)
+    }
+
+    @Test
+    fun interactiveSession_circleInitAndOutOfBoxPositivePinExpandsBox() {
+        val t = OnnxSegmentationCodec.computeSamTransform(origW = 1000, origH = 1000, padSize = 1024)
+        val poly = listOf(
+            NormPoint(0.20f, 0.25f),
+            NormPoint(0.45f, 0.25f),
+            NormPoint(0.45f, 0.70f),
+            NormPoint(0.20f, 0.70f)
+        )
+        val circleSession = InteractivePromptSession.fromCircle(poly, workW = 200, workH = 200)
+        assertNotNull(circleSession.initialBoxNorm)
+        assertNotNull(circleSession.initialCircleMask)
+        assertTrue(circleSession.seedPins.isNotEmpty())
+
+        val expanded = circleSession.withAddedPin(NormPoint(0.80f, 0.50f), positive = true)
+        val prompt = OnnxSegmentationCodec.buildSessionPrompt(expanded, t)!!
+        // Box top-left and bottom-right are labels[0] and labels[1].
+        assertEquals(OnnxSegmentationCodec.SAM_LABEL_BOX_TOP_LEFT, prompt.labels[0])
+        assertEquals(OnnxSegmentationCodec.SAM_LABEL_BOX_BOTTOM_RIGHT, prompt.labels[1])
+        val boxMaxX = prompt.points[2]
+        assertTrue("Expected box maxX to expand past 0.80 * 1024, got $boxMaxX", boxMaxX >= 0.80f * 1024f)
+    }
+
+    @Test
+    fun samDecodeMultiMask_retainsBothDisconnectedObjectsForTwoPositivePins() {
+        val t = OnnxSegmentationCodec.computeSamTransform(origW = 200, origH = 100, padSize = 1024)
+        val maskW = 64
+        val maskH = 64
+        val plane = maskW * maskH
+        val predMasks = FloatArray(3 * plane) { -5f }
+        // validW = 64, validH = 32.
+        // Put two disconnected objects in candidate mask 2 at left (x=10..20, y=10..22) and right (x=42..54, y=10..22).
+        for (y in 10..22) {
+            for (x in 10..20) predMasks[2 * plane + y * maskW + x] = 5f
+            for (x in 42..54) predMasks[2 * plane + y * maskW + x] = 5f
+        }
+        val ious = floatArrayOf(0.50f, 0.60f, 0.90f)
+        val session = InteractivePromptSession()
+            .withAddedPin(NormPoint(15f / 64f, 16f / 32f), positive = true)
+            .withAddedPin(NormPoint(48f / 64f, 16f / 32f), positive = true)
+        val prompt = OnnxSegmentationCodec.buildSessionPrompt(session, t)!!
+
+        val decoded = OnnxSegmentationCodec.decodeSamMultiMask(
+            predMasks = predMasks,
+            iouScores = ious,
+            numMasks = 3,
+            maskH = maskH,
+            maskW = maskW,
+            transform = t,
+            targetW = 200,
+            targetH = 100,
+            prompt = prompt
+        )
+        assertNotNull(decoded)
+        val m = decoded!!
+        assertEquals(1, m.pixels[50 * 200 + 47].toInt())  // left object kept
+        assertEquals(1, m.pixels[50 * 200 + 150].toInt()) // right object kept
+        assertEquals(0, m.pixels[50 * 200 + 100].toInt()) // gap stays background
     }
 }

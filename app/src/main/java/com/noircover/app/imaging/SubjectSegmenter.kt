@@ -7,6 +7,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.SystemClock
 import android.util.Log
+import com.noircover.app.core.InteractivePromptSession
 import com.noircover.app.core.LocalCvSegmenter
 import com.noircover.app.core.NormPoint
 import com.noircover.app.core.OnnxSegmentationCodec
@@ -190,23 +191,50 @@ class SubjectSegmenter(context: Context) : Closeable {
         }
     }
 
-    suspend fun segmentFromTap(
+    suspend fun segmentFromSession(
         sourceBitmap: Bitmap,
-        tapBaseNorm: NormPoint,
+        session: InteractivePromptSession,
         cacheKey: Any? = null
     ): SubjectDetectionResult? = withContext(Dispatchers.Default) {
+        if (session.isEmpty) return@withContext null
         mutex.withLock {
             val (mw, mh) = SubjectMaskGeometry.maskDimensionsFor(
                 sourceBitmap.width,
                 sourceBitmap.height,
                 SubjectMaskGeometry.DEFAULT_MASK_MAX_EDGE
             )
-            val embedding = ensureSamEmbedding(sourceBitmap, cacheKey) ?: return@withContext null
-            val prompt = OnnxSegmentationCodec.buildTapPrompt(tapBaseNorm, embedding.transform)
-            val mask = runSamDecoder(embedding, prompt, mw, mh) ?: return@withContext null
-            SubjectDetectionResult(mask = mask, engine = SegmentationEngine.SLIM_SAM)
+            val embedding = ensureSamEmbedding(sourceBitmap, cacheKey)
+            if (embedding != null) {
+                val prompt = OnnxSegmentationCodec.buildSessionPrompt(session, embedding.transform)
+                if (prompt != null) {
+                    val samMask = runSamDecoder(embedding, prompt, mw, mh)
+                    if (samMask != null && !samMask.isEmpty()) {
+                        return@withContext SubjectDetectionResult(
+                            mask = samMask,
+                            engine = SegmentationEngine.SLIM_SAM
+                        )
+                    }
+                }
+            }
+            if (session.initialCircleMask != null && session.userPins.isEmpty() && !session.initialCircleMask.isEmpty()) {
+                return@withContext SubjectDetectionResult(
+                    mask = session.initialCircleMask,
+                    engine = SegmentationEngine.LOCAL_CV
+                )
+            }
+            null
         }
     }
+
+    suspend fun segmentFromTap(
+        sourceBitmap: Bitmap,
+        tapBaseNorm: NormPoint,
+        cacheKey: Any? = null
+    ): SubjectDetectionResult? = segmentFromSession(
+        sourceBitmap = sourceBitmap,
+        session = InteractivePromptSession().withAddedPin(tapBaseNorm, true),
+        cacheKey = cacheKey
+    )
 
     suspend fun segmentFromCircle(
         sourceBitmap: Bitmap,
@@ -224,18 +252,16 @@ class SubjectSegmenter(context: Context) : Closeable {
             // Primary: SlimSAM-77 with Box + Interior Positive + Exterior Negative Ring prompt.
             val embedding = ensureSamEmbedding(sourceBitmap, cacheKey)
             if (embedding != null) {
-                val prompt = OnnxSegmentationCodec.buildCirclePrompt(
-                    polygonBaseNorm = polygonBaseNorm,
-                    workW = mw,
-                    workH = mh,
-                    transform = embedding.transform
-                )
-                val samMask = runSamDecoder(embedding, prompt, mw, mh)
-                if (samMask != null && !samMask.isEmpty()) {
-                    return@withContext SubjectDetectionResult(
-                        mask = samMask,
-                        engine = SegmentationEngine.SLIM_SAM
-                    )
+                val session = InteractivePromptSession.fromCircle(polygonBaseNorm, mw, mh)
+                val prompt = OnnxSegmentationCodec.buildSessionPrompt(session, embedding.transform)
+                if (prompt != null) {
+                    val samMask = runSamDecoder(embedding, prompt, mw, mh)
+                    if (samMask != null && !samMask.isEmpty()) {
+                        return@withContext SubjectDetectionResult(
+                            mask = samMask,
+                            engine = SegmentationEngine.SLIM_SAM
+                        )
+                    }
                 }
             }
 

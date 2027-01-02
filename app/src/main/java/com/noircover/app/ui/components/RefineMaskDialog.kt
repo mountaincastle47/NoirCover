@@ -82,9 +82,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.noircover.app.core.CropGeometry
 import com.noircover.app.core.ImageTransform
+import com.noircover.app.core.InteractivePromptSession
 import com.noircover.app.core.MaskCombineMode
 import com.noircover.app.core.MaskHistoryStack
 import com.noircover.app.core.NormPoint
+import com.noircover.app.core.PromptPin
 import com.noircover.app.core.SubjectMask
 import com.noircover.app.core.SubjectMaskGeometry
 import com.noircover.app.ui.theme.StudioColors
@@ -109,8 +111,7 @@ fun RefineMaskDialog(
     maskWidth: Int,
     maskHeight: Int,
     onAutoDetect: suspend () -> SubjectMask?,
-    onMagicTapSegment: suspend (SubjectMask?, NormPoint, MaskCombineMode) -> SubjectMask?,
-    onMagicCircleSegment: suspend (SubjectMask?, List<NormPoint>, MaskCombineMode) -> SubjectMask?,
+    onMagicSessionSegment: suspend (SubjectMask?, InteractivePromptSession, MaskCombineMode) -> SubjectMask?,
     onDismiss: () -> Unit,
     onApply: (SubjectMask?, Boolean) -> Unit
 ) {
@@ -122,6 +123,9 @@ fun RefineMaskDialog(
     var historyVersion by remember { mutableIntStateOf(0) }
     var activeTool by remember { mutableStateOf(RefineTool.ADD_BRUSH) }
     var combineMode by remember { mutableStateOf(MaskCombineMode.REPLACE) }
+    var magicSession by remember { mutableStateOf(InteractivePromptSession()) }
+    var magicBaseMask by remember { mutableStateOf<SubjectMask?>(null) }
+    var magicCombineMode by remember { mutableStateOf(MaskCombineMode.REPLACE) }
     var brushRadiusMaskPx by remember { mutableFloatStateOf(20f) }
     var showOverlay by remember { mutableStateOf(true) }
     var isProcessing by remember { mutableStateOf(false) }
@@ -177,9 +181,18 @@ fun RefineMaskDialog(
         historyVersion++
     }
 
+    fun resetMagicSession() {
+        magicSession = InteractivePromptSession()
+        magicBaseMask = null
+        magicCombineMode = combineMode
+    }
+
     // Touch handler reads latest state through rememberUpdatedState.
     val curTool by rememberUpdatedState(activeTool)
     val curCombineMode by rememberUpdatedState(combineMode)
+    val curMagicSession by rememberUpdatedState(magicSession)
+    val curMagicBaseMask by rememberUpdatedState(magicBaseMask)
+    val curMagicCombineMode by rememberUpdatedState(magicCombineMode)
     val curBrushRadius by rememberUpdatedState(brushRadiusMaskPx)
     val curMask by rememberUpdatedState(activeMask)
     val curProcessing by rememberUpdatedState(isProcessing)
@@ -231,6 +244,7 @@ fun RefineMaskDialog(
                     IconButton(
                         enabled = canUndo && !isProcessing,
                         onClick = {
+                            resetMagicSession()
                             activeMask = history.undo()
                             historyVersion++
                         }
@@ -245,6 +259,7 @@ fun RefineMaskDialog(
                     IconButton(
                         enabled = canRedo && !isProcessing,
                         onClick = {
+                            resetMagicSession()
                             activeMask = history.redo()
                             historyVersion++
                         }
@@ -437,10 +452,27 @@ fun RefineMaskDialog(
                                             val baseSnapshot = curMask?.clone()
                                             if (span < 28f) {
                                                 val tapNorm = screenToBaseNorm(down.position, baseRect, curZoom, curPan)
+                                                val existingSession = curMagicSession
+                                                val baseForSession: SubjectMask?
+                                                val sessionMode: MaskCombineMode
+                                                val nextSession: InteractivePromptSession
+                                                if (existingSession.isEmpty) {
+                                                    baseForSession = baseSnapshot
+                                                    sessionMode = modeSnapshot
+                                                    nextSession = existingSession.withAddedPin(tapNorm, positive = true)
+                                                    magicBaseMask = baseForSession
+                                                    magicCombineMode = sessionMode
+                                                } else {
+                                                    baseForSession = curMagicBaseMask
+                                                    sessionMode = curMagicCombineMode
+                                                    val isPositive = modeSnapshot != MaskCombineMode.ERASE
+                                                    nextSession = existingSession.withAddedPin(tapNorm, positive = isPositive)
+                                                }
+                                                magicSession = nextSession
                                                 scope.launch {
                                                     isProcessing = true
                                                     try {
-                                                        val seg = onMagicTapSegment(baseSnapshot, tapNorm, modeSnapshot)
+                                                        val seg = onMagicSessionSegment(baseForSession, nextSession, sessionMode)
                                                         if (seg != null) {
                                                             pushMask(seg)
                                                         }
@@ -452,10 +484,14 @@ fun RefineMaskDialog(
                                                 val normPts = drawnScreenPts.map {
                                                     screenToBaseNorm(it, baseRect, curZoom, curPan)
                                                 }
+                                                val nextSession = InteractivePromptSession.fromCircle(normPts, maskWidth, maskHeight)
+                                                magicBaseMask = baseSnapshot
+                                                magicCombineMode = modeSnapshot
+                                                magicSession = nextSession
                                                 scope.launch {
                                                     isProcessing = true
                                                     try {
-                                                        val seg = onMagicCircleSegment(baseSnapshot, normPts, modeSnapshot)
+                                                        val seg = onMagicSessionSegment(baseSnapshot, nextSession, modeSnapshot)
                                                         if (seg != null) {
                                                             pushMask(seg)
                                                         }
@@ -537,6 +573,46 @@ fun RefineMaskDialog(
                                     dstSize = dstSize,
                                     alpha = 0.48f
                                 )
+                            }
+                        }
+
+                        // Visible green (+) / red (−) pins for iterative Magic Circle refinement.
+                        if (activeTool == RefineTool.MAGIC_CIRCLE && magicSession.userPins.isNotEmpty()) {
+                            val invZoom = 1f / zoom.coerceAtLeast(1f)
+                            val pinR = 7.dp.toPx() * invZoom
+                            val pinOutline = 1.6.dp.toPx() * invZoom
+                            val glyphHalf = 3.2.dp.toPx() * invZoom
+                            val glyphStroke = 1.8.dp.toPx() * invZoom
+                            for (pin: PromptPin in magicSession.userPins) {
+                                val (rx, ry) = SubjectMaskGeometry.baseNormToRotatedCanvas(
+                                    nx = pin.point.x.toDouble(),
+                                    ny = pin.point.y.toDouble(),
+                                    baseW = baseWidth,
+                                    baseH = baseHeight,
+                                    transform = transform
+                                )
+                                val sx = (baseRect.left + rx * pxPerSrc).toFloat()
+                                val sy = (baseRect.top + ry * pxPerSrc).toFloat()
+                                val center = Offset(sx, sy)
+                                val fill = if (pin.positive) Color(0xFF22C55E) else Color(0xFFEF4444)
+                                drawCircle(color = fill, radius = pinR, center = center)
+                                drawCircle(color = Color.White, radius = pinR, center = center, style = Stroke(width = pinOutline))
+                                drawLine(
+                                    color = Color.White,
+                                    start = Offset(sx - glyphHalf, sy),
+                                    end = Offset(sx + glyphHalf, sy),
+                                    strokeWidth = glyphStroke,
+                                    cap = StrokeCap.Round
+                                )
+                                if (pin.positive) {
+                                    drawLine(
+                                        color = Color.White,
+                                        start = Offset(sx, sy - glyphHalf),
+                                        end = Offset(sx, sy + glyphHalf),
+                                        strokeWidth = glyphStroke,
+                                        cap = StrokeCap.Round
+                                    )
+                                }
                             }
                         }
                     }
@@ -648,7 +724,14 @@ fun RefineMaskDialog(
                                     if (selected) StudioColors.SubjectCyan else StudioColors.Outline,
                                     RoundedCornerShape(8.dp)
                                 )
-                                .clickable { activeTool = tool }
+                                .clickable {
+                                    if (activeTool != tool) {
+                                        if (activeTool == RefineTool.MAGIC_CIRCLE || tool == RefineTool.MAGIC_CIRCLE) {
+                                            resetMagicSession()
+                                        }
+                                        activeTool = tool
+                                    }
+                                }
                                 .padding(horizontal = 4.dp),
                             horizontalArrangement = Arrangement.Center,
                             verticalAlignment = Alignment.CenterVertically
@@ -762,6 +845,25 @@ fun RefineMaskDialog(
                                 )
                             }
                         }
+                        if (activeTool == RefineTool.MAGIC_CIRCLE && !magicSession.isEmpty) {
+                            Box(
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(StudioColors.SurfaceVariant)
+                                    .border(1.dp, StudioColors.SubjectCyan.copy(alpha = 0.7f), RoundedCornerShape(8.dp))
+                                    .clickable { resetMagicSession() }
+                                    .padding(horizontal = 10.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "New",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    color = StudioColors.SubjectCyan
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -776,6 +878,7 @@ fun RefineMaskDialog(
                             scope.launch {
                                 isProcessing = true
                                 try {
+                                    resetMagicSession()
                                     val detected = onAutoDetect()
                                     if (detected != null) pushMask(detected)
                                 } finally {
@@ -801,7 +904,10 @@ fun RefineMaskDialog(
 
                     OutlinedButton(
                         enabled = !isProcessing && activeMask != null && !activeMask!!.isEmpty(),
-                        onClick = { pushMask(null) },
+                        onClick = {
+                            resetMagicSession()
+                            pushMask(null)
+                        },
                         modifier = Modifier
                             .weight(0.26f)
                             .height(42.dp),
