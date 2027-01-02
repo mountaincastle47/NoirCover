@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **Moved to [NoirCover-Studio](https://github.com/mountaincastle47/NoirCover-Studio):** This Android repository has been consolidated with the Windows desktop app into a single unified monorepo powered by a shared Rust core (`crates/noircover-core` + Android JNI). Future development and unified releases live at https://github.com/mountaincastle47/NoirCover-Studio.
+
 # NoirCover
 
 A native Android (Kotlin + Jetpack Compose + Material 3) 1:1 black-and-white album cover maker with pixel-exact cropping, unified 360° cardinal-snap rotation, batch processing, and a locked vector Parental Advisory badge.
